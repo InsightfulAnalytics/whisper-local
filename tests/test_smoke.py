@@ -910,6 +910,19 @@ class HistoryWindowModuleTests(unittest.TestCase):
         from whisper_key import history_window
         self.assertTrue(hasattr(history_window, 'show_history'))
 
+    # `--history` is the whole process, so with block=True the window must have
+    # run and closed before show_history returns. On a daemon thread it died with
+    # the process half a second after opening.
+    def test_block_runs_the_window_before_returning(self):
+        import unittest.mock as mock
+        from whisper_key import history_window
+        fake_tk = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {'tkinter': fake_tk, 'pyperclip': mock.MagicMock()}), \
+                mock.patch('whisper_key.transcript_log.load_transcripts', return_value=[]):
+            history_window.show_history(block=True)
+        fake_tk.Tk.return_value.mainloop.assert_called_once()
+        self.assertIsNone(history_window._instance)
+
 
 class PartialInitShutdownTests(unittest.TestCase):
     # Regression for the 2026-07-06 field crash: audio setup failed (no mic),
@@ -1050,6 +1063,18 @@ class CheatSheetTests(unittest.TestCase):
     def test_module_importable(self):
         from whisper_key import cheat_sheet
         self.assertTrue(hasattr(cheat_sheet, 'show_cheat_sheet'))
+
+    # Same as the history window: `--cheat-sheet` needs the window to run on
+    # the calling thread until it is closed.
+    def test_block_runs_the_window_before_returning(self):
+        import unittest.mock as mock
+        from whisper_key import cheat_sheet
+        fake_tk = mock.MagicMock()
+        fake_config = mock.MagicMock(config={})
+        with mock.patch.dict(sys.modules, {'tkinter': fake_tk}):
+            cheat_sheet.show_cheat_sheet(fake_config, block=True)
+        fake_tk.Tk.return_value.mainloop.assert_called_once()
+        self.assertIsNone(cheat_sheet._current_root)
 
 
 class BundleLogsTests(unittest.TestCase):
