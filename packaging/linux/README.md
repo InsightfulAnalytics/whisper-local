@@ -44,6 +44,28 @@ The switch saves Omarchy's default dictation backend, stops the other backend's
 service and turns off its start at login, starts this one, and reloads Hyprland
 so the right `shortcuts.lua` is loaded. Nothing is uninstalled.
 
+## Bar widget
+
+`install.sh` links a widget for Omarchy's top bar (`omarchy-widget/`, plugin id
+`whisper-local.panel`). Add it to the bar once:
+
+```bash
+omarchy plugin enable whisper-local.panel --section right
+```
+
+Its microphone icon opens a panel with the last three dictations at the top and
+the app's whole tray menu below, wide enough for full labels. Up and Down move
+the cursor, C or Enter copies the dictation under it (C alone copies the newest),
+Right and Left go in and out of a submenu, and Escape closes. Right-click on the
+icon copies the newest dictation straight away. The icon dims while the app is
+not running, and the panel then offers to start it. The dictations come from
+`transcripts.jsonl`, so copying works even while the app is down. Set
+`recentCount` (1 to 10) on the widget to show more or fewer.
+
+Omarchy's stock tray does not know the widget, so the app's own tray icon stays
+beside it; to keep only one, right-click the tray's arrow and hide it there.
+Tests for the widget's helpers: `node --test packaging/linux/omarchy-widget/tests/`.
+
 ## Control from scripts
 
 ```bash

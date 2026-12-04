@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "whisper-local.panel",
+  "name": "Whisper Local",
+  "version": "1.0.0",
+  "author": "Whisper Local",
+  "license": "MIT",
+  "description": "Whisper Local in the Omarchy bar: the last few dictations to copy, and the app's whole menu.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Whisper Local",
+    "description": "The last few dictations (C copies one) above Whisper Local's own menu, shown in full.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "recentCount": 3
+    },
+    "schema": [
+      {
+        "key": "recentCount",
+        "type": "integer",
+        "label": "Recent dictations shown",
+        "min": 1,
+        "max": 10,
+        "step": 1,
+        "defaultValue": 3
+      }
+    ]
+  }
+}

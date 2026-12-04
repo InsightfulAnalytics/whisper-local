@@ -5,6 +5,13 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
 ## [Unreleased]
 
 ### Added
+- **Omarchy bar widget.** A microphone icon in the top bar opens a panel with the last three
+  dictations at the top and the app's whole tray menu below, wide and tall enough that no label
+  is cut short and nothing scrolls. Up and Down move a cursor, C (or Enter) copies the dictation
+  under it, Right and Left walk in and out of submenus, and right-clicking the icon copies the
+  newest dictation. Dictations come from `transcripts.jsonl`, so copying works while the app is
+  down; the icon dims then and the panel offers to start it. `install.sh` links it as
+  `whisper-local.panel` (`packaging/linux/omarchy-widget/`).
 - **Transcript fidelity guards.** A dictation quality audit found three ways the app could
   deliver words you did not say. All three are now guarded:
   - The LLM polish stage replaced the transcript with whatever the model returned, with no
