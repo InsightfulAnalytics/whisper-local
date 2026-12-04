@@ -414,9 +414,7 @@ def main():
 
     if args.history:
         from .history_window import show_history
-        show_history()
-        import time
-        time.sleep(0.5)
+        show_history(block=True)
         sys.exit(0)
 
     if args.enable_autostart:
@@ -439,9 +437,7 @@ def main():
 
     if args.cheat_sheet:
         from .cheat_sheet import show_cheat_sheet
-        show_cheat_sheet()
-        import time
-        time.sleep(0.5)
+        show_cheat_sheet(block=True)
         sys.exit(0)
 
     if args.bundle_logs is not None:

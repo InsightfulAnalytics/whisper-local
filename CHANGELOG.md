@@ -81,6 +81,13 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
   `user_settings.yaml`.
 
 ### Fixed
+- **Tray windows that ignored clicks, and CLI windows that vanished.** The running app already
+  owns a Tk interpreter (the level pill), and a window opened from the tray made a second one on
+  another thread: it drew and took typing, but buttons and key bindings never reached Python, so
+  "Add word to dictionary..." saved nothing. That dialog and the hotkey cheat sheet now open in
+  their own process, as the history and settings windows already did. `--history` and
+  `--cheat-sheet` ran their window on a daemon thread and exited half a second later, taking the
+  window with them; they now stay open until closed.
 - **A Hyprland reload could freeze the whole desktop.** `shortcuts.lua` started the key
   bridge with `io.popen`, and a reload closes that handle, which waits for the started process
   to exit. The bridge exits only at end of input, but every process Hyprland launched after it

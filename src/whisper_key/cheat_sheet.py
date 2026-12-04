@@ -18,8 +18,9 @@ _current_root = None
 
 # Public entry point. Pass config_manager and transforms_manager from the running
 # app when calling from the tray; the CLI path (--cheat-sheet) constructs a fresh
-# ConfigManager since no app instance is running.
-def show_cheat_sheet(config_manager=None, transforms_manager=None):
+# ConfigManager since no app instance is running, and passes block=True to run
+# the window on its own thread until closed (a daemon thread would die with it).
+def show_cheat_sheet(config_manager=None, transforms_manager=None, block=False):
     global _current_root
     with _thread_lock:
         try:
@@ -30,6 +31,9 @@ def show_cheat_sheet(config_manager=None, transforms_manager=None):
         except Exception:
             pass
 
+    if block:
+        _run(config_manager, transforms_manager)
+        return
     threading.Thread(
         target=_run,
         args=(config_manager, transforms_manager),
@@ -53,6 +57,8 @@ def _run(config_manager, transforms_manager):
     KEY_BG = '#21262d'
     ACCENT = '#1f6feb'
 
+    # The CLI path (`--cheat-sheet`, which the tray also uses) has no running
+    # app to borrow from, so it reads the settings and transforms itself.
     if config_manager is None:
         try:
             from .config_manager import ConfigManager
@@ -60,6 +66,12 @@ def _run(config_manager, transforms_manager):
         except Exception as e:
             logger.error(f"Could not load config: {e}")
             return
+        if transforms_manager is None:
+            try:
+                from .transforms import TransformsManager
+                transforms_manager = TransformsManager()
+            except Exception as e:
+                logger.warning(f"Could not load transforms: {e}")
 
     cfg = config_manager.config or {}
     hk = cfg.get('hotkey', {}) or {}

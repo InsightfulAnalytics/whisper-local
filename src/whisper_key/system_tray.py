@@ -512,15 +512,11 @@ class SystemTray:
         except Exception as e:
             self.logger.error(f"Failed to toggle autostart: {e}")
 
+    # Its own process, like the history window: the app already owns a Tk
+    # interpreter (the level pill), and a second one on a tray thread never
+    # delivers button clicks or key bindings to Python.
     def _open_cheat_sheet(self, icon=None, item=None):
-        try:
-            from .cheat_sheet import show_cheat_sheet
-            show_cheat_sheet(
-                config_manager=self.config_manager,
-                transforms_manager=getattr(self.state_manager, 'transforms_manager', None),
-            )
-        except Exception as e:
-            self.logger.error(f"Failed to open cheat sheet: {e}")
+        self._run_module_in_window('--cheat-sheet')
 
     def _run_selftest_in_window(self, icon=None, item=None):
         self._run_module_in_window('--selftest')
