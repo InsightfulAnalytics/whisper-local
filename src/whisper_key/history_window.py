@@ -13,9 +13,11 @@ _lock = threading.Lock()
 _instance = None
 
 
-# Public entry point. Spawns the window on a daemon thread so the caller
-# (CLI or tray) doesn't block. The window manages its own lifecycle.
-def show_history():
+# Public entry point. By default the window runs on a daemon thread so the
+# caller doesn't block. block=True runs it on the calling thread until it is
+# closed: `--history` needs that, because the window is the whole process there
+# and a daemon thread dies the moment the process exits.
+def show_history(block=False):
     global _instance
     with _lock:
         try:
@@ -183,8 +185,12 @@ def show_history():
             _refresh()
 
         root.mainloop()
+        _clear_ref()
 
-    threading.Thread(target=_run, daemon=True, name='history-window').start()
+    if block:
+        _run()
+    else:
+        threading.Thread(target=_run, daemon=True, name='history-window').start()
 
 
 # Modal-ish correction editor. `source` is the selected transcript (shown as a
