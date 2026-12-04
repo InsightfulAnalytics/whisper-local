@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=84.2.1", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -43,22 +43,22 @@ requires-python = ">=3.11"
 dependencies = [
     # Cross-platform
     "faster-whisper>=1.2.1",
-    "ctranslate2==4.8.4",
-    "numpy>=1.24.0",
-    "soxr>=0.3.0",
-    "sherpa-onnx>=1.11.3",
-    "sounddevice>=0.4.6",
-    "pyperclip>=1.8.2",
-    "ruamel.yaml>=0.18.14",
+    "ctranslate2==4.9.1",
+    "numpy>=2.4.6",
+    "soxr>=1.1.0",
+    "sherpa-onnx>=2.0.3",
+    "sounddevice>=0.5.6",
+    "pyperclip>=1.11.0",
+    "ruamel.yaml>=0.19.1",
     "pystray>=0.19.5",
-    "Pillow>=10.0.0",
-    "hf-xet>=1.1.5",
-    "playsound3>=2.0",
-    "ten-vad>=1.0.6",
+    "Pillow>=13.0.0",
+    "hf-xet>=1.8.0",
+    "playsound3>=3.3.2",
+    "ten-vad>=1.0.6.10",
 
     # Windows-only
     "global-hotkeys>=0.1.7; sys_platform=='win32'",
-    "pywin32>=306; sys_platform=='win32'",
+    "pywin32>=312; sys_platform=='win32'",
 
     # macOS-only
     "pyobjc-framework-Quartz; sys_platform=='darwin'",
@@ -68,10 +68,10 @@ dependencies = [
 [project.optional-dependencies]
 # Opt-in whisper.cpp backend (set `whisper.backend: whisper_cpp` in user_settings.yaml)
 # Models auto-download from huggingface.co/ggerganov/whisper.cpp on first use.
-whispercpp = ["pywhispercpp>=1.2"]
+whispercpp = ["pywhispercpp>=1.5.1"]
 
 # Spectral noise suppression via noisereduce (set `audio.noise_suppression.enabled: true`)
-noise = ["noisereduce>=3.0.0"]
+noise = ["noisereduce>=3.0.3"]
 
 # CUDA 12 cuBLAS for GPU transcription on Linux: ctranslate2's Linux wheel loads
 # libcublas.so.12, and whisper_engine preloads it from this wheel.
@@ -79,7 +79,7 @@ cuda = ["nvidia-cublas-cu12; sys_platform=='linux'"]
 
 # Claude cloud backend for AI polish/transforms/rephrase
 # (set `postprocess.llm.provider: claude` in user_settings.yaml)
-claude = ["anthropic>=0.40"]
+claude = ["anthropic>=2.14.0"]
 
 [project.scripts]
 whisper-local = "whisper_key.main:main"
