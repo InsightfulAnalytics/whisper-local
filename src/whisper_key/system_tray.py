@@ -544,10 +544,10 @@ class SystemTray:
 
     def _open_add_word_dialog(self, icon=None, item=None):
         try:
-            from .dictionary import show_add_word_dialog
-            show_add_word_dialog()
+            from .dictionary import open_add_word_dialog
+            open_add_word_dialog()
         except Exception as e:
-            self.logger.error(f"Failed to show add-word dialog: {e}")
+            self.logger.error(f"Failed to open add-word dialog: {e}")
 
     def _open_transforms_file(self, icon=None, item=None):
         try:
