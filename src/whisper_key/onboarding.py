@@ -4,7 +4,7 @@ import webbrowser
 
 from .platform import app
 from .terminal_ui import BOLD_GREEN, BOLD_RED, RESET, prompt_choice
-from .utils import restart_or_exit
+from .utils import python_module_command, restart_or_exit
 
 INSTALL_GPU = 1
 USE_CPU = 2
@@ -232,7 +232,7 @@ def _prompt_rdna1(gpu_name, config_manager):
 
 
 def _pip_install(packages):
-    cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir"] + packages
+    cmd = python_module_command("pip", "install", "--no-cache-dir", *packages)
     print("   Downloading runtime libraries... (this may take a few minutes)")
     result = subprocess.run(cmd)
     return result.returncode == 0
@@ -241,7 +241,7 @@ def _pip_install(packages):
 def _pip_install_wheel(url):
     print("   Installing GPU-optimized CTranslate2...")
     result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", url]
+        python_module_command("pip", "install", "--force-reinstall", "--no-deps", url)
     )
     return result.returncode == 0
 
