@@ -104,6 +104,17 @@ def _run(config_manager, transforms_manager):
         except Exception:
             pass
 
+    subtitle = "Change these in Settings → Hotkeys (changes take effect on next launch)."
+
+    # On Linux the app binds no keys itself: Hyprland does, so show its
+    # dictation bindings. Transform hotkeys are app-bound and so not active.
+    from .platform import IS_LINUX
+    if IS_LINUX:
+        items = _hyprland_items()
+        transforms = []
+        subtitle = ("Bound in Hyprland: Omarchy's dictation keys and "
+                    "~/.config/whisper-local/shortcuts.lua.")
+
     root = tk.Tk()
     with _thread_lock:
         _current_root = root
@@ -121,7 +132,7 @@ def _run(config_manager, transforms_manager):
     header.pack(fill='x', padx=20, pady=(18, 4))
     tk.Label(header, text="🎯 Your current hotkeys",
              bg=BG, fg=FG, font=('Segoe UI', 14, 'bold')).pack(anchor='w')
-    tk.Label(header, text="Change these in Settings → Hotkeys (changes take effect on next launch).",
+    tk.Label(header, text=subtitle,
              bg=BG, fg=FG_DIM, font=('Segoe UI', 9)).pack(anchor='w', pady=(0, 4))
 
     body = tk.Frame(root, bg=BG)
@@ -139,9 +150,11 @@ def _run(config_manager, transforms_manager):
         tk.Label(inner, text=key_text, bg=KEY_BG, fg=ACCENT,
                  font=('Consolas', 9, 'bold'),
                  padx=8, pady=2).pack(side='left', padx=(0, 10))
+        # Wraps short of the row's edge: the label column and the widest key
+        # leave about 210px, and a longer line was cut off rather than wrapped.
         tk.Label(inner, text=desc, bg=BG2, fg=FG_DIM,
                  font=('Segoe UI', 9), anchor='w', justify='left',
-                 wraplength=300).pack(side='left', fill='x', expand=True)
+                 wraplength=210).pack(side='left', fill='x', expand=True)
 
     for label, key, desc in items:
         _row(body, label, key, desc)
@@ -171,3 +184,72 @@ def _run(config_manager, transforms_manager):
 
     root.mainloop()
     _clear_ref()
+
+
+# =============================================================================
+# Hyprland dictation keys (Linux)
+# =============================================================================
+
+# Hyprland's modifier bits, in the order a combination is usually written.
+_HYPR_MODIFIERS = ((4, 'Ctrl'), (64, 'Super'), (8, 'Alt'), (1, 'Shift'))
+
+# A key that is itself a modifier sets its own bit while held ("Alt_R" arrives
+# with the Alt bit), which would read as "Alt+Right Alt".
+_HYPR_MODIFIER_KEY_BITS = {'Control': 4, 'Super': 64, 'Alt': 8, 'Shift': 1}
+
+_HYPR_KEY_NAMES = {
+    'SPACE': 'Space', 'RETURN': 'Enter', 'Escape': 'Esc', 'TAB': 'Tab',
+    'Alt_R': 'Right Alt', 'Alt_L': 'Left Alt',
+    'Control_R': 'Right Ctrl', 'Control_L': 'Left Ctrl',
+    'Super_R': 'Right Super', 'Super_L': 'Left Super',
+    'Shift_R': 'Right Shift', 'Shift_L': 'Left Shift',
+}
+
+
+# Writes one Hyprland binding as a key combination, e.g. "Ctrl+Alt+Space".
+def _hyprland_combo(bind: dict) -> str:
+    key = bind.get('key') or ''
+    modmask = bind.get('modmask') or 0
+    own_bit = _HYPR_MODIFIER_KEY_BITS.get(key.split('_')[0], 0)
+    modifiers = [name for bit, name in _HYPR_MODIFIERS if modmask & bit and bit != own_bit]
+    return '+'.join(modifiers + [_HYPR_KEY_NAMES.get(key, key)])
+
+
+# Pure core: turns Hyprland's binding list into cheat-sheet rows (label, key,
+# what it does). Picks bindings whose description mentions dictation. A key
+# bound on press and on release is push-to-talk, so the pair is one row.
+def hyprland_rows(binds: list) -> list:
+    dictation = [b for b in binds if 'dictation' in (b.get('description') or '').lower()]
+    released = {(b.get('modmask'), b.get('key')) for b in dictation if b.get('release')}
+
+    rows = []
+    for bind in dictation:
+        if bind.get('release'):
+            continue
+        combo = _hyprland_combo(bind)
+        label = (bind.get('description') or '').removeprefix('Whisper Local: ')
+        label = label[:1].upper() + label[1:]
+        if (bind.get('modmask'), bind.get('key')) in released:
+            rows.append(("Push to talk", f"Hold {combo}",
+                         "Hold to record; release to stop and paste"))
+        elif 'cancel' in label.lower():
+            rows.append((label, combo,
+                         "Discard the recording without transcribing (only while recording)"))
+        elif 'toggle' in label.lower():
+            rows.append((label, combo, "Press to start; press again to stop and paste"))
+        else:
+            rows.append((label, combo, ""))
+    return rows
+
+
+# Reads the live bindings over Hyprland's socket. Says so in a row when there
+# are none to show, rather than leaving the window empty.
+def _hyprland_items() -> list:
+    try:
+        from .platform.linux import hyprland
+        rows = hyprland_rows(hyprland.binds())
+    except Exception as e:
+        logger.warning(f"Could not read Hyprland's key bindings: {e}")
+        rows = []
+    return rows or [("No dictation keys found", None,
+                     "Hyprland isn't reachable, or no binding mentions dictation")]

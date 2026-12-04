@@ -3,6 +3,7 @@
 # request per connection, as hyprctl does, without spawning hyprctl itself:
 # a paste goes through here, so it should cost microseconds, not a process.
 
+import json
 import os
 import socket
 
@@ -53,3 +54,10 @@ def eval_lua(code: str):
     reply = request(f'eval {code}').strip()
     if reply != _EVAL_OK:
         raise RuntimeError(f"Hyprland rejected the Lua snippet: {reply}")
+
+
+# Every key binding Hyprland holds, as hyprctl's JSON gives them: key,
+# modmask, description, release and so on. The hotkey cheat sheet reads the
+# dictation keys from here, since on Linux Hyprland owns them, not the app.
+def binds() -> list:
+    return json.loads(request('j/binds'))

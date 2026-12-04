@@ -67,6 +67,11 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
 - Settings window checkboxes for all of the above.
 
 ### Changed
+- **The hotkey cheat sheet shows Hyprland's keys on Linux.** Linux never binds the app's own
+  hotkey settings, so the sheet listed keys that did nothing. It now reads the live dictation
+  bindings from Hyprland (Omarchy's and `shortcuts.lua`), shows push-to-talk as one "Hold" row,
+  and leaves out transform hotkeys, which Linux does not bind. Descriptions wrap instead of
+  running off the window's edge.
 - **Interior-pause splicing is now off by default** (`audio.trim_long_pauses: false`).
   It replaced silences longer than 2s with a 0.4s stub, cutting the middle out of a recording
   before Whisper saw it. Whisper decodes from context, so the words either side of each cut
