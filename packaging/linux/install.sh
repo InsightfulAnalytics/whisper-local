@@ -45,4 +45,11 @@ install -Dm644 "$here/shortcuts.lua" "$config/whisper-local/shortcuts.lua"
 install -Dm644 "$here/whisper-local.service" "$config/systemd/user/whisper-local.service"
 systemctl --user daemon-reload
 
+# The Omarchy bar widget, linked rather than copied so it follows this checkout.
+# Adding it to the bar is left to the user (see README.md).
+plugins="$config/omarchy/plugins"
+if [[ -d $plugins ]]; then
+  ln -sfn "$here/omarchy-widget" "$plugins/whisper-local.panel"
+fi
+
 echo "Whisper Local is installed. To dictate with it: whisper-local-use whisper-local"
