@@ -18,10 +18,10 @@ from .utils import get_user_app_data_path
 logger = logging.getLogger(__name__)
 USER_SETTINGS = "user_settings.yaml"
 
-# Singleton guard for the add-word dialog: re-invoking (tray click / repeated
-# CLI) raises the existing window instead of stacking new Tk roots + threads.
+# Singleton guard for the add-word dialog process: a second tray click while
+# it is open does nothing rather than stacking another window.
 _dialog_lock = threading.Lock()
-_dialog_root = None
+_dialog_process = None
 
 
 def list_hotwords() -> List[str]:
@@ -158,115 +158,114 @@ def show_dictionary() -> int:
     return 0
 
 
-def show_add_word_dialog(on_added=None):
-    global _dialog_root
+# =============================================================================
+# Add-word dialog
+# =============================================================================
+
+# Tray entry point. The dialog runs in its own process because the running app
+# already owns a Tk interpreter (the level pill's thread): a second Tk() on
+# another thread drew and took typing, but its Add button and Return key never
+# reached Python, so nothing was saved. One dialog at a time.
+def open_add_word_dialog():
+    global _dialog_process
+    import subprocess
+    from .utils import python_module_command
     with _dialog_lock:
-        try:
-            if _dialog_root is not None and _dialog_root.winfo_exists():
-                _dialog_root.lift()
-                _dialog_root.focus_force()
-                return
-        except Exception:
-            pass
-
-    def run():
-        global _dialog_root
-        try:
-            import tkinter as tk
-        except ImportError:
-            logger.info("Tkinter unavailable for add-word dialog")
+        if _dialog_process is not None and _dialog_process.poll() is None:
             return
-        try:
-            root = tk.Tk()
-            with _dialog_lock:
-                _dialog_root = root
-            root.title("Whisper Local — Add Word")
-            root.configure(bg='#0d1117')
-            try:
-                root.attributes('-topmost', True)
-            except Exception:
-                pass
+        _dialog_process = subprocess.Popen(
+            python_module_command('whisper_key.dictionary'),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
 
-            w, h = 380, 160
-            try:
-                root.update_idletasks()
-                sw = root.winfo_screenwidth()
-                sh = root.winfo_screenheight()
-                root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
-            except Exception:
-                root.geometry(f"{w}x{h}")
 
-            outer = tk.Frame(root, bg='#0d1117', padx=14, pady=12)
-            outer.pack(fill='both', expand=True)
+# The Tk dialog itself, run on the calling thread until closed. Only call it
+# from a process with no other Tk interpreter (open_add_word_dialog does that).
+def show_add_word_dialog():
+    try:
+        import tkinter as tk
+    except ImportError:
+        logger.info("Tkinter unavailable for add-word dialog")
+        return
 
-            tk.Label(outer, text="Add to your hotword dictionary",
-                     bg='#0d1117', fg='#3fb950',
-                     font=('Segoe UI Semibold', 11),
-                     anchor='w').pack(fill='x')
-            tk.Label(outer, text="Names, jargon, acronyms — anything Whisper mishears",
-                     bg='#0d1117', fg='#7d8590',
-                     font=('Segoe UI', 9),
-                     anchor='w').pack(fill='x', pady=(2, 10))
+    root = tk.Tk()
+    root.title("Whisper Local — Add Word")
+    root.configure(bg='#0d1117')
+    try:
+        root.attributes('-topmost', True)
+    except Exception:
+        pass
 
-            entry_var = tk.StringVar()
-            entry = tk.Entry(outer, textvariable=entry_var,
-                             bg='#161b22', fg='#c9d1d9',
-                             insertbackground='#c9d1d9',
-                             relief='flat', bd=0,
-                             font=('Segoe UI', 11))
-            entry.pack(fill='x', ipady=6, pady=(0, 12))
-            entry.focus_set()
+    outer = tk.Frame(root, bg='#0d1117', padx=14, pady=12)
+    outer.pack(fill='both', expand=True)
 
-            status_var = tk.StringVar(value="")
-            tk.Label(outer, textvariable=status_var,
-                     bg='#0d1117', fg='#7d8590',
-                     font=('Segoe UI', 9),
-                     anchor='w').pack(fill='x', pady=(0, 8))
+    tk.Label(outer, text="Add to your hotword dictionary",
+             bg='#0d1117', fg='#3fb950',
+             font=('Segoe UI Semibold', 11),
+             anchor='w').pack(fill='x')
+    tk.Label(outer, text="Names, jargon, acronyms — anything Whisper mishears",
+             bg='#0d1117', fg='#7d8590',
+             font=('Segoe UI', 9),
+             anchor='w').pack(fill='x', pady=(2, 10))
 
-            def commit(_=None):
-                word = entry_var.get().strip()
-                if not word:
-                    status_var.set("Type a word first.")
-                    return
-                ok = add_word(word)
-                if ok:
-                    status_var.set(f"Added '{word}'. Restart Whisper Local to apply.")
-                    entry_var.set("")
-                    if on_added:
-                        try: on_added(word)
-                        except Exception: pass
-                else:
-                    status_var.set(f"'{word}' is already in the dictionary.")
+    entry_var = tk.StringVar()
+    entry = tk.Entry(outer, textvariable=entry_var,
+                     bg='#161b22', fg='#c9d1d9',
+                     insertbackground='#c9d1d9',
+                     relief='flat', bd=0,
+                     font=('Segoe UI', 11))
+    entry.pack(fill='x', ipady=6, pady=(0, 12))
+    entry.focus_set()
 
-            def close(_=None):
-                global _dialog_root
-                with _dialog_lock:
-                    _dialog_root = None
-                try: root.destroy()
-                except Exception: pass
+    status_var = tk.StringVar(value="")
+    tk.Label(outer, textvariable=status_var,
+             bg='#0d1117', fg='#7d8590',
+             font=('Segoe UI', 9),
+             anchor='w').pack(fill='x', pady=(0, 8))
 
-            buttons = tk.Frame(outer, bg='#0d1117')
-            buttons.pack(fill='x')
+    # Saves the typed word and says what happened; the entry clears so the
+    # user can add several words in a row.
+    def commit(_=None):
+        word = entry_var.get().strip()
+        if not word:
+            status_var.set("Type a word first.")
+            return
+        if add_word(word):
+            status_var.set(f"Added '{word}'. Restart Whisper Local to apply.")
+            entry_var.set("")
+        else:
+            status_var.set(f"'{word}' is already in the dictionary.")
 
-            tk.Button(buttons, text="Close", command=close,
-                      bg='#161b22', fg='#c9d1d9',
-                      activebackground='#30363d', activeforeground='#c9d1d9',
-                      bd=0, relief='flat', padx=14, pady=6,
-                      font=('Segoe UI', 9), cursor='hand2').pack(side='right', padx=(8, 0))
-            tk.Button(buttons, text="Add", command=commit,
-                      bg='#3fb950', fg='#0d1117',
-                      activebackground='#46c155', activeforeground='#0d1117',
-                      bd=0, relief='flat', padx=14, pady=6,
-                      font=('Segoe UI Semibold', 9), cursor='hand2').pack(side='right')
+    def close(_=None):
+        root.destroy()
 
-            root.protocol("WM_DELETE_WINDOW", close)
-            root.bind('<Return>', commit)
-            root.bind('<Escape>', close)
-            root.mainloop()
-        except Exception as e:
-            logger.warning(f"Add-word dialog failed: {e}")
-        finally:
-            with _dialog_lock:
-                _dialog_root = None
+    buttons = tk.Frame(outer, bg='#0d1117')
+    buttons.pack(fill='x')
 
-    threading.Thread(target=run, daemon=True, name='add-word-dialog').start()
+    tk.Button(buttons, text="Close", command=close,
+              bg='#161b22', fg='#c9d1d9',
+              activebackground='#30363d', activeforeground='#c9d1d9',
+              bd=0, relief='flat', padx=14, pady=6,
+              font=('Segoe UI', 9), cursor='hand2').pack(side='right', padx=(8, 0))
+    tk.Button(buttons, text="Add", command=commit,
+              bg='#3fb950', fg='#0d1117',
+              activebackground='#46c155', activeforeground='#0d1117',
+              bd=0, relief='flat', padx=14, pady=6,
+              font=('Segoe UI Semibold', 9), cursor='hand2').pack(side='right')
+
+    # Size to the content (fonts differ per OS; a fixed height clipped the
+    # buttons on Linux), at least 380 wide, centred on the screen.
+    root.update_idletasks()
+    w = max(380, root.winfo_reqwidth())
+    h = root.winfo_reqheight()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.bind('<Return>', commit)
+    root.bind('<Escape>', close)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    show_add_word_dialog()
