@@ -10,9 +10,12 @@
 # Built on stdlib http.server so we don't add Flask/FastAPI as a hard dep.
 # The multipart parser is hand-rolled to keep dependencies tight.
 
+import hmac
 import io
+import ipaddress
 import json
 import logging
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +24,8 @@ logger = logging.getLogger(__name__)
 
 # Bound to loopback by default — this is a *local* tool and binding to 0.0.0.0
 # would expose your Whisper model to the network. Override via --serve-host
-# only if you understand the implications (e.g. a trusted LAN service).
+# only if you understand the implications. `--serve-host tailscale` binds to
+# the tailnet IP, and any non-loopback host requires WHISPER_LOCAL_API_KEY.
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 7777
 
@@ -31,6 +35,47 @@ DEFAULT_PORT = 7777
 # beyond any realistic audio upload (an hour of 16 kHz mono WAV is ~115 MB).
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
+# Shared secret for clients on other machines, sent as "Authorization: Bearer".
+# Read from the environment only, never from the synced settings file.
+API_KEY_ENV = 'WHISPER_LOCAL_API_KEY'
+
+
+# Loopback hosts may run without an API key; anything else may not
+def _is_loopback(host: str) -> bool:
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# Reads and drops a request body without holding it in memory. Oversized or
+# malformed lengths are left unread; the connection closes after the reply.
+def _discard_body(handler):
+    try:
+        remaining = int(handler.headers.get('Content-Length', '0'))
+    except ValueError:
+        remaining = 0
+    if remaining < 0 or remaining > MAX_UPLOAD_BYTES:
+        handler.close_connection = True
+        return
+    while remaining > 0:
+        chunk = handler.rfile.read(min(remaining, 64 * 1024))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+
+
+# Constant-time check of the request's bearer token against the server key
+def _is_authorised(headers, api_key: str) -> bool:
+    if not api_key:
+        return True
+    supplied = headers.get('Authorization', '')
+    if not supplied.startswith('Bearer '):
+        return False
+    return hmac.compare_digest(supplied[len('Bearer '):].encode('utf-8'), api_key.encode('utf-8'))
+
 
 # Public entry point. Builds the Whisper engine once at startup (warm cache,
 # fast subsequent transcriptions), then enters the http.server forever loop.
@@ -39,13 +84,29 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     print("\n🌐 Whisper Local — local OpenAI-compatible API server")
     print("─" * 60)
 
+    # "tailscale" binds to the tailnet IP only: reachable from your own devices
+    # over Tailscale, invisible to the LAN and the internet.
+    if host == 'tailscale':
+        from .tailscale import local_tailscale_ipv4
+        try:
+            host = local_tailscale_ipv4()
+        except RuntimeError as e:
+            print(f"❌ {e}")
+            return 1
+
+    api_key = os.environ.get(API_KEY_ENV, '')
+    if not api_key and not _is_loopback(host):
+        print(f"❌ Refusing to listen on {host} without an API key.")
+        print(f"   Set {API_KEY_ENV} (e.g. a random 32+ character string) and use the same value on each client.")
+        return 1
+
     try:
         engine = _build_engine()
     except Exception as e:
         print(f"❌ Could not initialise Whisper engine: {e}")
         return 1
 
-    handler_cls = _make_handler(engine)
+    handler_cls = _make_handler(engine, api_key)
     try:
         httpd = ThreadingHTTPServer((host, port), handler_cls)
     except OSError as e:
@@ -56,6 +117,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     print(f"   POST /v1/audio/transcriptions   — OpenAI-compatible Whisper endpoint")
     print(f"   GET  /v1/models                 — list available models")
     print(f"   GET  /health                    — liveness check")
+    print(f"   API key: {'required' if api_key else 'off (loopback only)'}")
     print("\n   Press Ctrl+C to stop.\n")
 
     try:
@@ -123,7 +185,7 @@ def _build_engine():
 # Factory that returns a per-server BaseHTTPRequestHandler subclass bound to
 # our engine. We use a factory (not module-level globals) so multiple servers
 # could in principle coexist with different configs.
-def _make_handler(engine):
+def _make_handler(engine, api_key: str = ''):
 
     # Single lock across requests — Whisper inference is single-threaded per
     # model instance, and serialising here gives predictable latency. If you
@@ -147,6 +209,14 @@ def _make_handler(engine):
                 self._json(404, {'error': {'message': 'Not found', 'type': 'not_found'}})
 
         def do_POST(self):
+            # Checked before reading the body, so an unauthorised client
+            # cannot make the server buffer a large upload
+            if not _is_authorised(self.headers, api_key):
+                # Discard the body in small chunks: never buffered, but read so
+                # the client gets the 401 instead of a reset connection
+                _discard_body(self)
+                self._json(401, {'error': {'message': 'Invalid or missing API key', 'type': 'invalid_api_key'}})
+                return
             if not self.path.startswith('/v1/audio/transcriptions'):
                 self._json(404, {'error': {'message': 'Not found', 'type': 'not_found'}})
                 return

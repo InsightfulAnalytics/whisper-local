@@ -67,6 +67,32 @@ whisper: # Whisper AI Model Settings
     # toggles this; you can also flip it manually here.
     task: transcribe
 
+    # Remote transcription: send each recording to a whisper-local server on
+    # another machine (`whisper-local --serve --serve-host tailscale` there) and
+    # paste its text here. Hotkeys, mic and paste stay on this machine. The
+    # server's own config chooses the model and hotwords. Translate is not sent.
+    remote:
+        enabled: false
+        # The server's Tailscale MagicDNS name or 100.x IP, e.g. http://homeserver:7777
+        url: ""
+        # Leave empty and set the WHISPER_LOCAL_API_KEY environment variable
+        # instead, so the key never sits in a synced settings file
+        api_key: ""
+        # Refuse any server address that is not on the Tailscale tailnet, so
+        # audio never travels over a plain LAN or the internet
+        require_tailscale: true
+        # Transcribe on this machine when the server cannot be reached. Keeps
+        # the local model loaded, so dictation works offline.
+        fallback_to_local: true
+        # Seconds to wait for the server to accept the connection; short, so an
+        # offline server falls back quickly
+        connect_timeout: 2
+        # Seconds to wait for the transcription itself
+        timeout: 30
+        # Seconds to skip the server after a failure, so each recording does not
+        # wait out connect_timeout again
+        retry_after: 60
+
     # Available models (set enabled: false to hide from menu)
     # To add custom models (CTranslate2 format), add entry with source (HuggingFace or local path)
     # Example: my-model: {source: "username/repo-ct2", label: "My Model", group: custom}

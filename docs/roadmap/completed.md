@@ -3,6 +3,7 @@
 > Inherited from upstream `whisper-key-local`. Issue and PR links below point to the upstream repo for context.
 
 
+- As a *user* I want **server mode** so I can run transcription on one machine and dictate from other devices (`whisper.remote`, over Tailscale)
 - As a *user* I want an optional **"transcription complete" sound** so I get an audible cue when the result is ready ([#35](https://github.com/PinW/whisper-key-local/pull/35))
 - As a *user*, I want **audio recording length** so I can get a feel for transcription times
 - As a *user*, I want **distinct cancel sound** so I can immediately tell when I cancelled vs stopped recording

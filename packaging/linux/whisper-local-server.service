@@ -1,0 +1,17 @@
+[Unit]
+Description=Whisper Local transcription server (Tailscale only)
+# Tailscale must be up first: --serve-host tailscale binds to the tailnet IP
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+# Holds WHISPER_LOCAL_API_KEY=... (chmod 600); never put the key in this file
+EnvironmentFile=%h/.config/whisperkey/server.env
+ExecStart=%h/.local/share/whisper-local/venv/bin/whisper-local --serve --serve-host tailscale --serve-port 7777
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

@@ -224,6 +224,10 @@ whisper-local --serve            # listens on http://127.0.0.1:7777
 whisper-local --serve --serve-port 8080
 ```
 
+To dictate on a laptop and transcribe on a home server, run the server with
+`--serve-host tailscale` and turn on `whisper.remote` on the laptop: see
+[Remote transcription over Tailscale](docs/remote-transcription.md).
+
 ```bash
 # Drop-in compatible with the OpenAI SDK:
 curl -X POST http://127.0.0.1:7777/v1/audio/transcriptions \
