@@ -28,4 +28,4 @@ jobs:
       # on Windows, so install it here rather than skipping the crash-guard tests.
       - if: runner.os == 'Windows'
         run: pip install pywin32
-      - run: python -m unittest tests.test_smoke -v
+      - run: python -m unittest tests.test_smoke tests.test_remote_transcription -v

@@ -164,7 +164,43 @@ def setup_streaming(streaming_config, model_registry):
         model_registry=model_registry
     )
 
+# Remote transcription wraps the local engine (its fallback) when enabled
 def setup_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions=False, config_manager=None):
+    remote_config = whisper_config.get('remote') or {}
+    if not remote_config.get('enabled'):
+        return setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions, config_manager)
+
+    local_engine = None
+    if remote_config.get('fallback_to_local', True):
+        local_engine = setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions, config_manager)
+
+    try:
+        return _build_remote_engine(remote_config, whisper_config, local_engine, vad_manager, log_transcriptions)
+    except ValueError as e:
+        # A bad URL or missing key should not stop dictation: run locally
+        print(f"[!] Remote transcription off: {e}")
+        if local_engine:
+            return local_engine
+        return setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions, config_manager)
+
+def _build_remote_engine(remote_config, whisper_config, local_engine, vad_manager, log_transcriptions):
+    from .whisper_engine_remote import WhisperEngineRemote
+    return WhisperEngineRemote(
+        url=remote_config['url'],
+        api_key=remote_config.get('api_key', ''),
+        require_private_network=remote_config.get('require_private_network', True),
+        connect_timeout=remote_config.get('connect_timeout', 2),
+        timeout=remote_config.get('timeout', 30),
+        retry_after=remote_config.get('retry_after', 60),
+        local_engine=local_engine,
+        language=whisper_config['language'],
+        initial_prompt=whisper_config.get('initial_prompt', ''),
+        task=whisper_config.get('task', 'transcribe'),
+        vad_manager=vad_manager,
+        log_transcriptions=log_transcriptions,
+    )
+
+def setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions=False, config_manager=None):
     backend = whisper_config.get('backend', 'faster_whisper')
 
     if backend == 'whisper_cpp':
@@ -271,7 +307,7 @@ def _handle_gpu_failure(error, whisper_config, vad_manager, model_registry, log_
     handle_gpu_failure(error, config_manager)
     whisper_config['device'] = 'cpu'
     whisper_config['compute_type'] = 'int8'
-    return setup_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions)
+    return setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions)
 
 
 def setup_signal_handlers(shutdown_event):
@@ -356,7 +392,7 @@ def main():
     parser.add_argument('--cheat-sheet', action='store_true', help='Show your currently configured hotkeys in a window')
     parser.add_argument('--bundle-logs', metavar='PATH', nargs='?', const='', help='Create a redacted diagnostic zip for bug reports')
     parser.add_argument('--serve', action='store_true', help='Run a local OpenAI-compatible Whisper API server')
-    parser.add_argument('--serve-host', default='127.0.0.1', help='Server bind host (default: 127.0.0.1)')
+    parser.add_argument('--serve-host', default='127.0.0.1', help='Server bind host (default: 127.0.0.1). Any non-loopback host needs WHISPER_LOCAL_API_KEY set')
     parser.add_argument('--serve-port', type=int, default=7777, help='Server bind port (default: 7777)')
     args = parser.parse_args()
 

@@ -116,7 +116,6 @@
 - As a *developer* I want **project file context** so I can reference files in voice and tag them in chats hands free
 
 ### Agent & API Integration
-- As a *user* I want **server mode** so I can run transcription on one machine and send audio/receive text from other devices on my LAN (centralized processing for multiple users)
 - As a *user* I want **headless/API input mode** so I can receive audio from external sources instead of local microphone
 - As a *user* I want **headless/API output mode** so transcriptions can be sent to external services instead of clipboard
 - As a *user* I want to **send transcriptions to CLI agents** (Claude Code, Codex, etc.) so I can voice-control coding assistants

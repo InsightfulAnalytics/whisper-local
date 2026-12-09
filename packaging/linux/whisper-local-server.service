@@ -1,0 +1,18 @@
+[Unit]
+Description=Whisper Local transcription server (home network)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Holds WHISPER_LOCAL_API_KEY=... (chmod 600); never put the key in this file
+EnvironmentFile=%h/.config/whisperkey/server.env
+# 0.0.0.0 listens on every interface; firewall the port to the LAN and do not
+# forward it on the router
+ExecStart=%h/.local/share/whisper-local/venv/bin/whisper-local --serve --serve-host 0.0.0.0 --serve-port 7777
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

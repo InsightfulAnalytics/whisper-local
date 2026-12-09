@@ -5,6 +5,17 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
 ## [Unreleased]
 
 ### Added
+- **Remote transcription on the home network.** Dictate on a laptop and transcribe on a home
+  server: with `whisper.remote.enabled`, each recording goes to a `whisper-local --serve` server
+  and the text comes back to paste. The client refuses public server addresses, and before
+  sending audio it has the server sign a random nonce with the shared key
+  (`WHISPER_LOCAL_API_KEY`), so a different machine at the same address on another network gets
+  nothing. Away from home it transcribes locally, skipping the server for `retry_after` seconds
+  so each recording does not wait out a timeout. Setup guide: `docs/remote-transcription.md`.
+- **`--serve` hardening.** Any non-loopback host now requires `WHISPER_LOCAL_API_KEY`;
+  transcription requests without the matching bearer token get 401. New
+  `GET /v1/whisper-local/identity` endpoint for the client's identity check.
+  `packaging/linux/whisper-local-server.service` runs the server at boot.
 - **Omarchy bar widget.** A microphone icon in the top bar opens a panel with the last three
   dictations at the top and the app's whole tray menu below, wide and tall enough that no label
   is cut short and nothing scrolls. Up and Down move a cursor, C (or Enter) copies the dictation
