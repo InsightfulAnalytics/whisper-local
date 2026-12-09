@@ -174,11 +174,21 @@ def setup_whisper_engine(whisper_config, vad_manager, model_registry, log_transc
     if remote_config.get('fallback_to_local', True):
         local_engine = setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions, config_manager)
 
+    try:
+        return _build_remote_engine(remote_config, whisper_config, local_engine, vad_manager, log_transcriptions)
+    except ValueError as e:
+        # A bad URL or missing key should not stop dictation: run locally
+        print(f"[!] Remote transcription off: {e}")
+        if local_engine:
+            return local_engine
+        return setup_local_whisper_engine(whisper_config, vad_manager, model_registry, log_transcriptions, config_manager)
+
+def _build_remote_engine(remote_config, whisper_config, local_engine, vad_manager, log_transcriptions):
     from .whisper_engine_remote import WhisperEngineRemote
     return WhisperEngineRemote(
         url=remote_config['url'],
         api_key=remote_config.get('api_key', ''),
-        require_tailscale=remote_config.get('require_tailscale', True),
+        require_private_network=remote_config.get('require_private_network', True),
         connect_timeout=remote_config.get('connect_timeout', 2),
         timeout=remote_config.get('timeout', 30),
         retry_after=remote_config.get('retry_after', 60),
@@ -382,7 +392,7 @@ def main():
     parser.add_argument('--cheat-sheet', action='store_true', help='Show your currently configured hotkeys in a window')
     parser.add_argument('--bundle-logs', metavar='PATH', nargs='?', const='', help='Create a redacted diagnostic zip for bug reports')
     parser.add_argument('--serve', action='store_true', help='Run a local OpenAI-compatible Whisper API server')
-    parser.add_argument('--serve-host', default='127.0.0.1', help='Server bind host (default: 127.0.0.1). "tailscale" binds to this machine\'s Tailscale IP; any non-loopback host needs WHISPER_LOCAL_API_KEY set')
+    parser.add_argument('--serve-host', default='127.0.0.1', help='Server bind host (default: 127.0.0.1). Any non-loopback host needs WHISPER_LOCAL_API_KEY set')
     parser.add_argument('--serve-port', type=int, default=7777, help='Server bind port (default: 7777)')
     args = parser.parse_args()
 

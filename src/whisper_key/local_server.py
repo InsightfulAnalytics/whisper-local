@@ -19,13 +19,16 @@ import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from .whisper_engine_remote import IDENTITY_PATH, identity_proof
 
 logger = logging.getLogger(__name__)
 
 # Bound to loopback by default — this is a *local* tool and binding to 0.0.0.0
 # would expose your Whisper model to the network. Override via --serve-host
-# only if you understand the implications. `--serve-host tailscale` binds to
-# the tailnet IP, and any non-loopback host requires WHISPER_LOCAL_API_KEY.
+# only if you understand the implications: any non-loopback host requires
+# WHISPER_LOCAL_API_KEY, and the router should not forward the port.
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 7777
 
@@ -83,16 +86,6 @@ def _is_authorised(headers, api_key: str) -> bool:
 def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     print("\n🌐 Whisper Local — local OpenAI-compatible API server")
     print("─" * 60)
-
-    # "tailscale" binds to the tailnet IP only: reachable from your own devices
-    # over Tailscale, invisible to the LAN and the internet.
-    if host == 'tailscale':
-        from .tailscale import local_tailscale_ipv4
-        try:
-            host = local_tailscale_ipv4()
-        except RuntimeError as e:
-            print(f"❌ {e}")
-            return 1
 
     api_key = os.environ.get(API_KEY_ENV, '')
     if not api_key and not _is_loopback(host):
@@ -198,7 +191,9 @@ def _make_handler(engine, api_key: str = ''):
             logger.debug(f"[server] {self.address_string()} {fmt % args}")
 
         def do_GET(self):
-            if self.path.startswith('/health'):
+            if self.path.startswith(IDENTITY_PATH):
+                self._identity()
+            elif self.path.startswith('/health'):
                 self._json(200, {'status': 'ok'})
             elif self.path.startswith('/v1/models'):
                 self._json(200, {
@@ -259,6 +254,19 @@ def _make_handler(engine, api_key: str = ''):
                 self._text(200, text)
             else:
                 self._json(200, {'text': text})
+
+        # Proves to a dictation client that this is its server: signs the
+        # client's nonce with the shared key, so the client can check before
+        # it sends any audio. Needs no auth; the proof reveals nothing.
+        def _identity(self):
+            if not api_key:
+                self._json(404, {'error': {'message': 'No API key configured', 'type': 'not_found'}})
+                return
+            nonce = (parse_qs(urlsplit(self.path).query).get('nonce') or [''])[0]
+            if not 16 <= len(nonce) <= 128:
+                self._json(400, {'error': {'message': 'nonce must be 16-128 characters', 'type': 'invalid_request_error'}})
+                return
+            self._json(200, {'proof': identity_proof(api_key, nonce)})
 
         def _json(self, status, payload):
             body = json.dumps(payload).encode('utf-8')

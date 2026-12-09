@@ -1,26 +1,30 @@
 # whisper_engine_remote.py
-# Sends each recording to a whisper-local server (`whisper-local --serve`) on a
-# home machine over Tailscale, and falls back to the local engine when the server
-# cannot be reached. Mirrors WhisperEngine's public API so state_manager does not
-# care which engine it holds. Enabled via whisper.remote.enabled.
+# Sends each recording to a whisper-local server (`whisper-local --serve`) on the
+# home network, and falls back to the local engine when the server cannot be
+# reached (away from home). Mirrors WhisperEngine's public API so state_manager
+# does not care which engine it holds. Enabled via whisper.remote.enabled.
 
+import hashlib
+import hmac
 import http.client
 import io
+import ipaddress
 import json
 import logging
 import os
+import secrets
+import socket
 import time
 import uuid
 import wave
-from typing import Callable, Optional
-from urllib.parse import urlsplit
+from typing import Callable, List, Optional
+from urllib.parse import quote, urlsplit
 
 import numpy as np
 
-from . import tailscale
-
 API_KEY_ENV = 'WHISPER_LOCAL_API_KEY'
 SAMPLE_RATE = 16000
+IDENTITY_PATH = '/v1/whisper-local/identity'
 
 
 class RemoteTranscriptionError(Exception):
@@ -36,7 +40,7 @@ class WhisperEngineRemote:
     def __init__(self,
                  url: str,
                  api_key: str = '',
-                 require_tailscale: bool = True,
+                 require_private_network: bool = True,
                  connect_timeout: float = 2.0,
                  timeout: float = 30.0,
                  retry_after: float = 60.0,
@@ -47,17 +51,20 @@ class WhisperEngineRemote:
                  vad_manager=None,
                  log_transcriptions: bool = False):
         parts = urlsplit(url)
-        if parts.scheme not in ('http', 'https') or not parts.hostname:
-            raise ValueError(f"whisper.remote.url must look like http://host:7777, got '{url}'")
+        if parts.scheme != 'http' or not parts.hostname:
+            raise ValueError(f"whisper.remote.url must look like http://192.168.1.20:7777, got '{url}'")
 
-        self.url = url
-        self.scheme = parts.scheme
-        self.host = parts.hostname
-        self.port = parts.port or (443 if parts.scheme == 'https' else 80)
-        self.path = parts.path.rstrip('/') + '/v1/audio/transcriptions'
         # Prefer the environment so the key never sits in a synced settings file
         self.api_key = os.environ.get(API_KEY_ENV) or api_key or ''
-        self.require_tailscale = require_tailscale
+        if not self.api_key:
+            raise ValueError(
+                f"Remote transcription needs an API key: set {API_KEY_ENV} to the server's key")
+
+        self.url = url
+        self.host = parts.hostname
+        self.port = parts.port or 80
+        self.base_path = parts.path.rstrip('/')
+        self.require_private_network = require_private_network
         self.connect_timeout = connect_timeout
         self.timeout = timeout
         self.retry_after = retry_after
@@ -77,10 +84,8 @@ class WhisperEngineRemote:
         self._last_failure = 0.0
 
         fallback = 'local fallback on' if local_engine else 'no local fallback'
-        guard = 'Tailscale only' if require_tailscale else 'any network'
+        guard = 'home network only' if require_private_network else 'any network'
         print(f"🌐 Remote transcription: {self.url} ({guard}, {fallback})")
-        if not self.api_key:
-            print(f"   [!] No API key set. Set {API_KEY_ENV} to match the server's key.")
 
     # ---------------------------------------------------------------------
     # Settings that state_manager changes at runtime (profiles, language
@@ -175,16 +180,18 @@ class WhisperEngineRemote:
         print(f"   ↩ Transcribing locally ({reason})")
         return self.local_engine.transcribe_audio(audio_data)
 
-    # Uploads the recording as WAV and returns the server's text
+    # Checks the network and the server's identity, then uploads the recording
     def _transcribe_remotely(self, audio_data: np.ndarray) -> Optional[str]:
         connect_host = self.host
-        if self.require_tailscale:
-            try:
-                # Connect to the checked address, not the name, so a DNS change
-                # between the check and the connect cannot leave the tailnet.
-                connect_host = tailscale.require_tailscale_host(self.host, self.port)[0]
-            except ConnectionError as e:
-                raise RemoteTranscriptionError(str(e)) from e
+        if self.require_private_network:
+            # Connect to the checked address, not the name, so a DNS change
+            # between the check and the connect cannot send audio elsewhere
+            connect_host = require_private_host(self.host, self.port)[0]
+
+        # Away from home the same LAN address can be someone else's machine,
+        # so the server must prove it holds the key before it gets any audio
+        started = time.time()
+        self._verify_server(connect_host)
 
         fields = {'model': 'whisper-1', 'response_format': 'json'}
         if self._language:
@@ -194,13 +201,14 @@ class WhisperEngineRemote:
         if self._task == 'translate':
             self.logger.info("Translate task is not sent to the server; it transcribes")
         body, content_type = _build_multipart(fields, _encode_wav(audio_data))
+        headers = {
+            'Content-Type': content_type,
+            'Content-Length': str(len(body)),
+            'Authorization': f'Bearer {self.api_key}',
+        }
 
-        headers = {'Content-Type': content_type, 'Content-Length': str(len(body))}
-        if self.api_key:
-            headers['Authorization'] = f'Bearer {self.api_key}'
-
-        started = time.time()
-        payload = self._post(connect_host, body, headers)
+        payload = self._request(connect_host, 'POST', '/v1/audio/transcriptions', body, headers,
+                                timeout=self.timeout)
         try:
             text = (json.loads(payload).get('text') or '').strip()
         except (ValueError, AttributeError) as e:
@@ -218,23 +226,35 @@ class WhisperEngineRemote:
         print(f"   ✓ Transcribed (remote, {elapsed:.1f}s): '{text}'")
         return text
 
-    # One HTTP POST with separate connect and read timeouts, so an offline
-    # server fails within connect_timeout while a long recording still has time.
-    def _post(self, connect_host: str, body: bytes, headers: dict) -> bytes:
-        if self.scheme == 'https':
-            # Certificates are issued for the name, so TLS keeps it for SNI
-            conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.connect_timeout)
-        else:
-            conn = http.client.HTTPConnection(connect_host, self.port, timeout=self.connect_timeout)
+    # Challenge-response: the server signs a fresh random nonce with the shared
+    # key. Proves the server knows the key without the client revealing it.
+    def _verify_server(self, connect_host: str):
+        nonce = secrets.token_hex(16)
+        payload = self._request(connect_host, 'GET', f'{IDENTITY_PATH}?nonce={quote(nonce)}',
+                                None, {}, timeout=self.connect_timeout)
+        try:
+            proof = json.loads(payload).get('proof', '')
+        except (ValueError, AttributeError):
+            proof = ''
+        if not hmac.compare_digest(str(proof), identity_proof(self.api_key, nonce)):
+            raise RemoteTranscriptionError(
+                f"{self.host} did not prove it holds the API key; not your server, "
+                f"or {API_KEY_ENV} differs between the two machines")
+
+    # One HTTP request. The connect timeout is kept short so an absent server
+    # (away from home) fails fast; the read timeout leaves time for transcription.
+    def _request(self, connect_host: str, method: str, path: str, body: Optional[bytes],
+                 headers: dict, timeout: float) -> bytes:
+        conn = http.client.HTTPConnection(connect_host, self.port, timeout=self.connect_timeout)
         try:
             try:
                 conn.connect()
             except OSError as e:
                 raise RemoteTranscriptionError(f"could not connect to {self.host}:{self.port} ({e})") from e
-            conn.sock.settimeout(self.timeout)
+            conn.sock.settimeout(timeout)
             headers = dict(headers, Host=f'{self.host}:{self.port}')
             try:
-                conn.request('POST', self.path, body=body, headers=headers)
+                conn.request(method, self.base_path + path, body=body, headers=headers)
                 response = conn.getresponse()
                 payload = response.read()
             except OSError as e:
@@ -247,6 +267,42 @@ class WhisperEngineRemote:
             return payload
         finally:
             conn.close()
+
+
+# -------------------------------------------------------------------------
+# Network and identity checks (shared with local_server)
+# -------------------------------------------------------------------------
+
+# The value a genuine server returns for a nonce: HMAC-SHA256 under the shared
+# key, with a fixed label so the proof cannot be replayed as anything else.
+def identity_proof(api_key: str, nonce: str) -> str:
+    message = f'whisper-local-identity:{nonce}'.encode('utf-8')
+    return hmac.new(api_key.encode('utf-8'), message, hashlib.sha256).hexdigest()
+
+
+# True for home-network addresses: 192.168/16, 10/8, 172.16/12, link-local and
+# IPv6 unique-local. Loopback is allowed for a server on the same machine.
+def is_private_address(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split('%', 1)[0])
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+# Resolves the server host and refuses it unless every address is private, so
+# a misconfigured URL can never send audio across the internet.
+def require_private_host(host: str, port: int) -> List[str]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise RemoteTranscriptionError(f"could not resolve '{host}' ({e}); not on the home network?") from e
+    addresses = sorted({info[4][0] for info in infos})
+    public = [a for a in addresses if not is_private_address(a)]
+    if public:
+        raise RemoteTranscriptionError(
+            f"'{host}' resolves to {', '.join(public)}, which is not a home-network address")
+    return addresses
 
 
 # -------------------------------------------------------------------------

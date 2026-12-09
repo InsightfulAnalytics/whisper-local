@@ -30,8 +30,8 @@ Open-source fork of [PinW/whisper-key-local](https://github.com/PinW/whisper-key
 | **Diagnostics** | `doctor.py` | `--doctor` health checks across all subsystems | - |
 | **Self-Test** | `selftest.py` | `--selftest` automated mic/model/transcribe/clipboard check | sounddevice |
 | **Log Bundler** | `bundle_logs.py` | `--bundle-logs` redacted diagnostic zip for bug reports | zipfile, re |
-| **Local API Server** | `local_server.py` | `--serve` OpenAI-compatible Whisper HTTP endpoint; API key, `--serve-host tailscale` | http.server |
-| **Remote Transcription** | `whisper_engine_remote.py` + `tailscale.py` | Sends recordings to a `--serve` server over Tailscale, local fallback (`docs/remote-transcription.md`) | http.client |
+| **Local API Server** | `local_server.py` | `--serve` OpenAI-compatible Whisper HTTP endpoint; API key, identity proof | http.server |
+| **Remote Transcription** | `whisper_engine_remote.py` | Sends recordings to a `--serve` server on the home LAN after it proves its identity, local fallback (`docs/remote-transcription.md`) | http.client, hmac |
 | **Settings GUI** | `settings_ui.py` | `--settings` Tkinter settings editor with search | tkinter |
 | **Transcript History** | `history_window.py` + `transcript_log.py` | `--history` searchable journal of past transcriptions | tkinter, json |
 | **Hotkey Cheat Sheet** | `cheat_sheet.py` | Window listing currently configured hotkeys | tkinter |

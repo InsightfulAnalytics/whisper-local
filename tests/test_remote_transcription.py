@@ -1,7 +1,8 @@
 # test_remote_transcription.py
 # Covers remote transcription end to end: the client engine talking to a real
-# local_server on loopback (auth, fields sent, fallback when the server is down)
-# and the Tailscale address checks. Needs only numpy, so CI's lean job runs it.
+# local_server on loopback (auth, server identity proof, fields sent, fallback
+# when the server is down) and the home-network address checks. Needs only
+# numpy, so CI's lean job runs it.
 
 import os
 import sys
@@ -16,8 +17,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from whisper_key import local_server, tailscale  # noqa: E402
-from whisper_key.whisper_engine_remote import API_KEY_ENV, WhisperEngineRemote  # noqa: E402
+from whisper_key import local_server, whisper_engine_remote  # noqa: E402
+from whisper_key.whisper_engine_remote import (  # noqa: E402
+    API_KEY_ENV, RemoteTranscriptionError, WhisperEngineRemote, is_private_address, require_private_host)
 
 API_KEY = "test-key-123"
 ONE_SECOND = np.full(16000, 0.1, dtype=np.float32)
@@ -46,30 +48,31 @@ class FakeEngine:
         return False
 
 
-# --- Tailscale address checks -------------------------------------------------
+# --- Home-network address checks ---------------------------------------------
 
-class TailscaleAddressTests(unittest.TestCase):
+def _fake_resolve(*addresses):
+    return mock.patch.object(whisper_engine_remote.socket, 'getaddrinfo',
+                             return_value=[(None, None, None, '', (a, 7777)) for a in addresses])
 
-    def test_recognises_tailnet_addresses(self):
-        self.assertTrue(tailscale.is_tailscale_ip('100.101.102.103'))
-        self.assertTrue(tailscale.is_tailscale_ip('fd7a:115c:a1e0::1'))
 
-    def test_rejects_lan_public_and_garbage(self):
-        for address in ('192.168.1.10', '10.0.0.5', '8.8.8.8', '127.0.0.1', '100.128.0.1', 'homeserver'):
-            self.assertFalse(tailscale.is_tailscale_ip(address), address)
+class PrivateAddressTests(unittest.TestCase):
 
-    def test_host_resolving_off_tailnet_is_refused(self):
-        with self.assertRaises(ConnectionError):
-            tailscale.require_tailscale_host('127.0.0.1', 7777)
+    def test_recognises_home_network_addresses(self):
+        for address in ('192.168.1.20', '10.0.0.5', '172.16.4.4', '127.0.0.1', 'fd00::1', 'fe80::1%3'):
+            self.assertTrue(is_private_address(address), address)
 
-    def test_host_with_any_off_tailnet_address_is_refused(self):
-        with mock.patch.object(tailscale, 'resolve_addresses', return_value=['100.64.0.5', '192.168.1.5']):
-            with self.assertRaises(ConnectionError):
-                tailscale.require_tailscale_host('homeserver', 7777)
+    def test_rejects_public_and_garbage(self):
+        for address in ('8.8.8.8', '1.1.1.1', '2606:4700::1111', 'homeserver'):
+            self.assertFalse(is_private_address(address), address)
 
-    def test_tailnet_host_is_accepted(self):
-        with mock.patch.object(tailscale, 'resolve_addresses', return_value=['100.64.0.5']):
-            self.assertEqual(tailscale.require_tailscale_host('homeserver', 7777), ['100.64.0.5'])
+    def test_host_with_any_public_address_is_refused(self):
+        with _fake_resolve('192.168.1.20', '1.1.1.1'):
+            with self.assertRaises(RemoteTranscriptionError):
+                require_private_host('homeserver', 7777)
+
+    def test_private_host_is_accepted(self):
+        with _fake_resolve('192.168.1.20'):
+            self.assertEqual(require_private_host('homeserver', 7777), ['192.168.1.20'])
 
 
 # --- Server-side guards -------------------------------------------------------
@@ -112,8 +115,7 @@ class RemoteRoundTripTests(unittest.TestCase):
     def _client(self, api_key=API_KEY, local_engine=None, port=None):
         return WhisperEngineRemote(
             url=f'http://127.0.0.1:{port or self.port}', api_key=api_key,
-            require_tailscale=False, connect_timeout=1, timeout=5,
-            local_engine=local_engine)
+            connect_timeout=1, timeout=5, local_engine=local_engine)
 
     def test_transcribes_remotely_and_sends_language_and_prompt(self):
         client = self._client()
@@ -144,12 +146,28 @@ class RemoteRoundTripTests(unittest.TestCase):
         client = self._client(port=1)
         self.assertIsNone(client.transcribe_audio(ONE_SECOND))
 
-    def test_tailscale_guard_blocks_loopback_server(self):
+    def test_impostor_server_gets_no_audio(self):
+        # Same address, different machine: it cannot sign the nonce with our key
+        impostor_engine = FakeEngine(reply='impostor')
+        impostor = ThreadingHTTPServer(('127.0.0.1', 0), local_server._make_handler(impostor_engine, 'other-key'))
+        threading.Thread(target=impostor.serve_forever, daemon=True).start()
+        self.addCleanup(impostor.server_close)
+        self.addCleanup(impostor.shutdown)
         local = FakeEngine(reply='local text')
-        client = WhisperEngineRemote(url=f'http://127.0.0.1:{self.port}', api_key=API_KEY,
-                                     require_tailscale=True, local_engine=local)
+        client = self._client(local_engine=local, port=impostor.server_address[1])
         self.assertEqual(client.transcribe_audio(ONE_SECOND), 'local text')
+        self.assertEqual(impostor_engine.calls, [])
+
+    def test_public_server_address_is_refused(self):
+        local = FakeEngine(reply='local text')
+        client = self._client(local_engine=local)
+        with _fake_resolve('8.8.8.8'):
+            self.assertEqual(client.transcribe_audio(ONE_SECOND), 'local text')
         self.assertEqual(self.server_engine.calls, [])
+
+    def test_missing_key_is_a_config_error(self):
+        with self.assertRaises(ValueError):
+            self._client(api_key='')
 
     def test_runtime_settings_mirror_to_local_engine(self):
         local = FakeEngine()

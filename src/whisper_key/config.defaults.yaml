@@ -68,24 +68,26 @@ whisper: # Whisper AI Model Settings
     task: transcribe
 
     # Remote transcription: send each recording to a whisper-local server on
-    # another machine (`whisper-local --serve --serve-host tailscale` there) and
+    # your home network (`whisper-local --serve --serve-host 0.0.0.0` there) and
     # paste its text here. Hotkeys, mic and paste stay on this machine. The
     # server's own config chooses the model and hotwords. Translate is not sent.
+    # Away from home the server is not found and this machine transcribes.
     remote:
         enabled: false
-        # The server's Tailscale MagicDNS name or 100.x IP, e.g. http://homeserver:7777
+        # The server's LAN address, e.g. http://192.168.1.20:7777
         url: ""
         # Leave empty and set the WHISPER_LOCAL_API_KEY environment variable
-        # instead, so the key never sits in a synced settings file
+        # instead, so the key never sits in a synced settings file. Required:
+        # the server proves it holds the key before any audio is sent.
         api_key: ""
-        # Refuse any server address that is not on the Tailscale tailnet, so
-        # audio never travels over a plain LAN or the internet
-        require_tailscale: true
+        # Refuse any server address that is not a home-network (private) address,
+        # so audio never crosses the internet
+        require_private_network: true
         # Transcribe on this machine when the server cannot be reached. Keeps
-        # the local model loaded, so dictation works offline.
+        # the local model loaded, so dictation works away from home.
         fallback_to_local: true
         # Seconds to wait for the server to accept the connection; short, so an
-        # offline server falls back quickly
+        # absent server falls back quickly
         connect_timeout: 2
         # Seconds to wait for the transcription itself
         timeout: 30
