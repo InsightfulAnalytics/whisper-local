@@ -113,6 +113,13 @@ def python_module_command(module: str, *args: str) -> list:
     return [sys.executable, '-P', '-m', module, *args]
 
 
+# The command that starts another copy of the app with this copy's flags. It runs
+# the module, not argv[0]: the Windows launcher reports argv[0] without its .exe,
+# so that path does not exist.
+def app_relaunch_command() -> list:
+    return python_module_command('whisper_key.main', *sys.argv[1:])
+
+
 def get_version():
     if is_installed_package():
         import importlib.metadata

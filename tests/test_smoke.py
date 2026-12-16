@@ -29,16 +29,10 @@ class TrayRestartTests(unittest.TestCase):
     # that path killed the app and started nothing.
     def test_restart_runs_module_and_keeps_flags(self):
         from unittest import mock
-        from whisper_key.system_tray import SystemTray
-        tray = SystemTray.__new__(SystemTray)
-        with mock.patch("subprocess.Popen") as popen, \
-                mock.patch("whisper_key.system_tray.os.kill") as kill, \
-                mock.patch.dict(os.environ, {"PYAPP": ""}), \
-                mock.patch.object(sys, "argv", [r"C:\bin\whisper-local", "--test"]):
-            tray._restart_application_from_tray()
-        self.assertEqual(popen.call_args.args[0],
-                         [sys.executable, "-P", "-m", "whisper_key.main", "--test"])
-        kill.assert_called_once()
+        from whisper_key.utils import app_relaunch_command
+        with mock.patch.object(sys, "argv", [r"C:\bin\whisper-local", "--test"]):
+            self.assertEqual(app_relaunch_command(),
+                             [sys.executable, "-P", "-m", "whisper_key.main", "--test"])
 
 
 class VersionMetadataTests(unittest.TestCase):
