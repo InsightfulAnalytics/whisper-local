@@ -475,16 +475,16 @@ class SystemTray:
     def _restart_application_from_tray(self, icon=None, item=None):
         # Relaunch, then quit this instance — the new one's single-instance guard
         # takes over the lock. Prefer the pyapp .exe when present (the standalone
-        # build); otherwise re-exec the current interpreter + argv. Only quit if
-        # the relaunch actually spawned, so a failed restart can't just kill the app.
+        # build); otherwise run the module with the same flags. Only quit if the
+        # relaunch actually spawned, so a failed restart can't just kill the app.
         import subprocess
-        import sys
+        from .utils import app_relaunch_command
         try:
             pyapp = os.environ.get('PYAPP', '')
             if pyapp and os.path.isfile(pyapp):
                 subprocess.Popen([pyapp])
             else:
-                subprocess.Popen([sys.executable] + sys.argv)
+                subprocess.Popen(app_relaunch_command())
         except Exception as e:
             self.logger.error(f"Restart failed to relaunch: {e}")
             self.notify("Restart failed — please relaunch manually.")

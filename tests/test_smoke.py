@@ -24,6 +24,17 @@ class HotkeyParsingTests(unittest.TestCase):
         self.assertEqual(beautify_hotkey(""), "")
 
 
+class TrayRestartTests(unittest.TestCase):
+    # The Windows launcher sets argv[0] to a path without .exe, so relaunching
+    # that path killed the app and started nothing.
+    def test_restart_runs_module_and_keeps_flags(self):
+        from unittest import mock
+        from whisper_key.utils import app_relaunch_command
+        with mock.patch.object(sys, "argv", [r"C:\bin\whisper-local", "--test"]):
+            self.assertEqual(app_relaunch_command(),
+                             [sys.executable, "-P", "-m", "whisper_key.main", "--test"])
+
+
 class VersionMetadataTests(unittest.TestCase):
     def test_pyproject_has_local_name(self):
         import tomllib
