@@ -104,6 +104,9 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
   `user_settings.yaml`.
 
 ### Fixed
+- **Tray > Restart closed the app on Windows and never reopened it.** It relaunched `argv[0]` as
+  a script, but the installed launcher reports that path without its `.exe`, so Python failed with
+  "can't open file" after the old instance had already quit. It now runs the app's module.
 - **Tray windows that ignored clicks, and CLI windows that vanished.** The running app already
   owns a Tk interpreter (the level pill), and a window opened from the tray made a second one on
   another thread: it drew and took typing, but buttons and key bindings never reached Python, so

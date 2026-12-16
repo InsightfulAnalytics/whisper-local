@@ -475,16 +475,18 @@ class SystemTray:
     def _restart_application_from_tray(self, icon=None, item=None):
         # Relaunch, then quit this instance — the new one's single-instance guard
         # takes over the lock. Prefer the pyapp .exe when present (the standalone
-        # build); otherwise re-exec the current interpreter + argv. Only quit if
-        # the relaunch actually spawned, so a failed restart can't just kill the app.
+        # build); otherwise run the module with the same flags. argv[0] is no use as
+        # the script path: the Windows launcher reports it without its .exe. Only quit
+        # if the relaunch actually spawned, so a failed restart can't just kill the app.
         import subprocess
         import sys
+        from .utils import python_module_command
         try:
             pyapp = os.environ.get('PYAPP', '')
             if pyapp and os.path.isfile(pyapp):
                 subprocess.Popen([pyapp])
             else:
-                subprocess.Popen([sys.executable] + sys.argv)
+                subprocess.Popen(python_module_command('whisper_key.main', *sys.argv[1:]))
         except Exception as e:
             self.logger.error(f"Restart failed to relaunch: {e}")
             self.notify("Restart failed — please relaunch manually.")
