@@ -5,6 +5,9 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
 ## [Unreleased]
 
 ### Added
+- **`right_alt` as a Windows hotkey.** Set `hotkey.recording_hotkey: right_alt` to hold the right
+  Alt key to dictate. It also works on layouts where that key is AltGr (US-International and most
+  European ones), which send Ctrl with it.
 - **Remote transcription on the home network.** Dictate on a laptop and transcribe on a home
   server: with `whisper.remote.enabled`, each recording goes to a `whisper-local --serve` server
   and the text comes back to paste. The client refuses public server addresses, and before
