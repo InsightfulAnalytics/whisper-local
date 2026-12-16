@@ -24,6 +24,30 @@ class HotkeyParsingTests(unittest.TestCase):
         self.assertEqual(beautify_hotkey(""), "")
 
 
+class RightAltHotkeyTests(unittest.TestCase):
+    # Right Alt arrives with Alt, plus Ctrl where the layout makes it AltGr, and
+    # global-hotkeys ignores a hotkey while an unlisted modifier is down.
+    def _registered(self, combination):
+        import runpy
+        from unittest import mock
+        library = mock.Mock()  # not installed in CI
+        with mock.patch.dict(sys.modules, {"global_hotkeys": library}):
+            backend = runpy.run_path(
+                str(ROOT / "src" / "whisper_key" / "platform" / "windows" / "hotkeys.py"))
+            backend["register"]([[combination, "press", "release", False]])
+        return library.register_hotkeys.call_args.args[0]
+
+    def test_right_alt_registers_plain_and_altgr_forms(self):
+        self.assertEqual(self._registered("right_alt"), [
+            ["alt + right_menu", "press", "release", False],
+            ["control + alt + right_menu", "press", "release", False],
+        ])
+
+    def test_other_hotkeys_register_once(self):
+        self.assertEqual(self._registered("ctrl+win"),
+                         [["control + window", "press", "release", False]])
+
+
 class TrayRestartTests(unittest.TestCase):
     # The Windows launcher sets argv[0] to a path without .exe, so relaunching
     # that path killed the app and started nothing.

@@ -191,7 +191,7 @@ streaming: # Real-time STT (Experimental)
 hotkey: # Hotkey Configuration
     # Key combination to start recording
     # Format: modifier+modifier+key (use lowercase)
-    # Windows modifiers: ctrl, shift, alt, win
+    # Windows modifiers: ctrl, shift, alt, win, right_alt (the right Alt key only)
     # macOS modifiers: cmd, ctrl, shift, option, fn
     # Examples:
     #   - "ctrl+win"      (Windows default)
