@@ -143,6 +143,7 @@ def setup_audio_recorder(audio_config, state_manager, vad_manager, streaming_man
         streaming_manager=streaming_manager,
         on_streaming_result=state_manager.handle_streaming_result,
         device=audio_config['input_device'],
+        preferred_host=state_manager.get_current_audio_host(),
         noise_suppression_config=audio_config.get('noise_suppression') or {},
         trim_long_pauses=audio_config.get('trim_long_pauses', False),
         debug_save_wav=audio_config.get('debug_save_wav', False),

@@ -71,19 +71,11 @@ def _test_audio_capture():
         return False, (f"Missing audio library: {e}", "pip install --upgrade whisper-local")
 
     device_index = None
-    configured_host = None
     try:
         from .config_manager import ConfigManager
         audio_cfg = ConfigManager(quiet=True).get_audio_config()
-        configured_host = audio_cfg.get('host')
-        input_device = audio_cfg.get('input_device', 'default')
-        if isinstance(input_device, int) and input_device >= 0:
-            device_index = input_device
-        elif isinstance(input_device, str) and input_device.isdigit():
-            device_index = int(input_device)
-        elif configured_host:
-            from .doctor import _resolve_host_default_input
-            device_index = _resolve_host_default_input(configured_host)
+        from .audio_devices import resolve_microphone
+        device_index = resolve_microphone(audio_cfg.get('input_device'), audio_cfg.get('host'))
     except Exception:
         pass
 

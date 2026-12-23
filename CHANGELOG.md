@@ -81,6 +81,12 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
 - Settings window checkboxes for all of the above.
 
 ### Changed
+- **The chosen microphone is saved by name.** `audio.input_device` used to hold a PortAudio
+  device number, which changes as devices come and go, so a saved choice could end up on another
+  device, even a speaker loopback. It now holds the name. The named microphone is used whenever it
+  is connected, including when it is plugged in after the app starts; the system default stands in
+  until then. A number left in `user_settings.yaml` is ignored with a warning: pick the microphone
+  again from the tray.
 - **The hotkey cheat sheet shows Hyprland's keys on Linux.** Linux never binds the app's own
   hotkey settings, so the sheet listed keys that did nothing. It now reads the live dictation
   bindings from Hyprland (Omarchy's and `shortcuts.lua`), shows push-to-talk as one "Hold" row,
@@ -107,6 +113,8 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
   `user_settings.yaml`.
 
 ### Fixed
+- **No false "Microphone lost" at startup on Windows.** The first attempt to open the microphone
+  fails on each launch and the immediate retry works. Only a repeated failure is announced now.
 - **Tray > Restart closed the app on Windows and never reopened it.** It relaunched `argv[0]` as
   a script, but the installed launcher reports that path without its `.exe`, so Python failed with
   "can't open file" after the old instance had already quit. It now runs the app's module.

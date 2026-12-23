@@ -28,6 +28,7 @@ from typing import Optional
 
 import sounddevice as sd
 
+from . import audio_devices
 from .audio_recorder import AudioRecorder, PORTAUDIO_LOCK
 from .whisper_engine import WhisperEngine
 from .clipboard_manager import ClipboardManager
@@ -1083,7 +1084,25 @@ class StateManager:
         except Exception:
             return False
 
+    # A tray menu can outlive the device numbers it was built with, so a number
+    # that no longer carries the clicked name is looked up again by that name.
+    def _refresh_device_id(self, device_id: int, device_name: str) -> Optional[int]:
+        if self._get_device_name(device_id) == device_name:
+            return device_id
+        try:
+            with PORTAUDIO_LOCK:
+                return audio_devices.find_microphone(device_name, self._current_audio_host)
+        except Exception as e:
+            self.logger.error(f"Failed to look up microphone '{device_name}': {e}")
+            return None
+
     def request_audio_device_change(self, device_id: int, device_name: str):
+        if isinstance(device_id, int) and device_id >= 0:
+            device_id = self._refresh_device_id(device_id, device_name)
+            if device_id is None:
+                self.logger.warning(f"Microphone '{device_name}' is no longer connected")
+                return False
+
         if not self._is_valid_audio_device_id(device_id):
             self.logger.warning(f"Rejected invalid audio device id: {device_id!r}")
             return False
@@ -1091,6 +1110,7 @@ class StateManager:
         current_state = self.get_current_state()
 
         if device_id == self.audio_recorder.device:
+            self.audio_recorder.prefer_current_device()
             return True
 
         if current_state == "recording":
@@ -1115,7 +1135,7 @@ class StateManager:
             print(f"🎤 Switching to: {device_name}")
 
             old_recorder = self.audio_recorder
-            old_device = old_recorder.device
+            old_device, old_host = old_recorder.get_device_preference()
             channels = old_recorder.channels
             dtype = old_recorder.dtype
             max_duration = old_recorder.max_duration
@@ -1146,13 +1166,14 @@ class StateManager:
                     streaming_manager=streaming_manager,
                     on_streaming_result=on_streaming_result,
                     device=device_id if device_id != -1 else None,
+                    preferred_host=self._current_audio_host,
                     noise_suppression_config=noise_cfg,
                     trim_long_pauses=audio_cfg.get('trim_long_pauses', False),
                     debug_save_wav=audio_cfg.get('debug_save_wav', False),
                 )
             except Exception:
                 # Best-effort restore on the previous device so dictation stays usable.
-                self.logger.warning(f"Failed to open new audio device {device_id}; attempting restore of {old_device}")
+                self.logger.warning(f"Failed to open new audio device {device_id}; attempting restore of {old_device or 'the default'}")
                 restored = AudioRecorder(
                     on_vad_event=self.handle_vad_event,
                     channels=channels,
@@ -1163,6 +1184,7 @@ class StateManager:
                     streaming_manager=streaming_manager,
                     on_streaming_result=on_streaming_result,
                     device=old_device,
+                    preferred_host=old_host,
                     noise_suppression_config=noise_cfg,
                     trim_long_pauses=audio_cfg.get('trim_long_pauses', False),
                     debug_save_wav=audio_cfg.get('debug_save_wav', False),
@@ -1262,31 +1284,10 @@ class StateManager:
     def _get_default_device_for_host(self, host_name: str) -> Optional[int]:
         try:
             with PORTAUDIO_LOCK:
-                target_index = None
-                target_host = None
-                hostapis = sd.query_hostapis()
-                for idx, host in enumerate(hostapis):
-                    if host['name'].lower() == host_name.lower():
-                        target_index = idx
-                        target_host = host
-                        break
-                else:
-                    return None
-
-                default_input = target_host.get('default_input_device', -1)
-                if default_input is not None and default_input >= 0:
-                    device_info = sd.query_devices(default_input)
-                    if device_info.get('max_input_channels', 0) > 0:
-                        return default_input
-
-                all_devices = sd.query_devices()
-                for idx, device in enumerate(all_devices):
-                    if device['hostapi'] == target_index and device.get('max_input_channels', 0) > 0:
-                        return idx
+                return audio_devices.find_host_default_microphone(host_name)
         except Exception as e:
             self.logger.error(f"Failed to determine default device for host {host_name}: {e}")
-
-        return None
+            return None
 
     def _get_device_name(self, device_id: int) -> str:
         try:

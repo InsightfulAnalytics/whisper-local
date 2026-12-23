@@ -32,6 +32,7 @@ import numpy as np
 import sounddevice as sd
 import soxr
 
+from . import audio_devices
 from .safe_io import downmix_to_mono
 from .voice_activity_detection import VadEvent, VadManager, VAD_CHUNK_SIZE
 
@@ -66,6 +67,7 @@ class AudioRecorder:
                  streaming_manager=None,
                  on_streaming_result: Callable[[str, bool], None] = None,
                  device=None,
+                 preferred_host: Optional[str] = None,
                  noise_suppression_config: Optional[dict] = None,
                  trim_long_pauses: bool = False,
                  debug_save_wav: bool = False):
@@ -105,7 +107,7 @@ class AudioRecorder:
         self.streaming_manager = streaming_manager
         self.on_streaming_result = on_streaming_result
 
-        self.resolve_device(device)
+        self.resolve_device(device, preferred_host)
         self._test_audio_source()
 
         self.continuous_streaming = self._setup_continuous_streaming()
@@ -158,35 +160,47 @@ class AudioRecorder:
         if self.on_streaming_result:
             self.on_streaming_result(text, is_final)
 
-    def resolve_device(self, device):
-        # A chosen device is remembered by name as well as index: PortAudio
-        # renumbers devices whenever the stream recovery reloads its list.
+    # Accepts "default"/None, a microphone name (from the config; it need not be
+    # connected yet) or a current device index (a live switch). Whatever is chosen
+    # is remembered by name, because PortAudio renumbers devices on every reload.
+    def resolve_device(self, device, preferred_host: Optional[str] = None):
         self._preferred_device_name = None
-        self._preferred_hostapi = None
-        if device == "default" or device is None:
-            self.device = None
-            self._resolve_hostapi(None)
-        elif isinstance(device, int):
-            try:
-                with PORTAUDIO_LOCK:
+        self._preferred_hostapi = preferred_host
+        self.device = None
+        try:
+            with PORTAUDIO_LOCK:
+                if isinstance(device, int):
                     device_info = sd.query_devices(device)
-                if device_info.get('max_input_channels', 0) > 0:
-                    self.device = device
-                    self._resolve_hostapi(device_info)
-                    self._preferred_device_name = device_info['name']
-                    self._preferred_hostapi = self.device_hostapi
-                else:
-                    self.logger.warning(f"Selected device {device} has no input channels; using default input instead")
-                    self.device = None
-                    self._resolve_hostapi(None)
-            except Exception as e:
-                self.logger.warning(f"Failed to load device {device}: {e}. Falling back to default input")
-                self.device = None
-                self._resolve_hostapi(None)
-        else:
-            self.logger.warning(f"Invalid device parameter: {device}, using default")
+                    if device_info.get('max_input_channels', 0) > 0:
+                        self.device = device
+                        self.prefer_current_device()
+                    else:
+                        self.logger.warning(f"Selected device {device} has no input channels; using default input instead")
+                elif device and device != "default":
+                    self._preferred_device_name = device
+
+                if self.device is None:
+                    self.device = self._find_preferred_device()
+                self._resolve_hostapi(None if self.device is None else sd.query_devices(self.device))
+        except Exception as e:
+            self.logger.warning(f"Failed to load device {device}: {e}. Falling back to default input")
             self.device = None
             self._resolve_hostapi(None)
+
+    # Makes the microphone in use the chosen one. Needed when the user picks the
+    # stand-in: otherwise the unplugged original would take over on its return.
+    def prefer_current_device(self):
+        if self.device is None:
+            return
+        with PORTAUDIO_LOCK:
+            device_info = sd.query_devices(self.device)
+            self._preferred_hostapi = sd.query_hostapis(device_info['hostapi'])['name']
+        self._preferred_device_name = device_info['name']
+
+    # The remembered choice as (name or None, host API), for building a recorder
+    # that keeps the same preference.
+    def get_device_preference(self):
+        return self._preferred_device_name, self._preferred_hostapi
 
     def _resolve_hostapi(self, device_info):
         try:
@@ -268,22 +282,27 @@ class AudioRecorder:
     # whenever it fails to open, stalls, or the set of microphones changes. It
     # never gives up; with no microphone available it keeps retrying quietly.
     def _capture_loop(self):
+        failed_attempts = 0
         while self._capture_running:
             try:
                 stream = self._open_stream()
             except Exception as e:
-                first_failure = self._outage_reason is None
-                self._report_outage(f"could not open the microphone ({e})")
-                # The first failure is retried at once: it is usually a stale
-                # PortAudio device list, or one initialised on another thread
-                # (WASAPI then refuses to start the stream), and a reload on this
-                # thread fixes both. Repeat failures mean no microphone: back off.
-                if not first_failure:
+                failed_attempts += 1
+                # The first failure is retried at once and not announced: it is
+                # usually a stale PortAudio device list, or one initialised on
+                # another thread (WASAPI then refuses to start the stream, as on
+                # every launch), and a reload on this thread fixes both. Repeat
+                # failures mean no microphone: say so and back off.
+                if failed_attempts == 1:
+                    self.logger.info(f"First attempt to open the microphone failed ({e}); retrying")
+                else:
+                    self._report_outage(f"could not open the microphone ({e})")
                     self._sleep_while_running(self.REOPEN_RETRY_SECONDS)
                 if self._capture_running:
                     self._reload_devices()
                 continue
 
+            failed_attempts = 0
             self._report_recovered()
             should_reopen = self._watch_stream()
             self._close_stream(stream)
@@ -382,21 +401,13 @@ class AudioRecorder:
             if not self.is_recording or self._recording_rate != previous_rate:
                 self._buffer.clear()
 
-    # Finds the user's chosen device again by name, since a reload renumbers
-    # devices. While it is unplugged, the same host API's default input stands
-    # in (a WASAPI setup stays on WASAPI); None means the system default.
+    # Finds the user's chosen device again by name, logging when it is absent and
+    # another microphone stands in, so a surprising microphone can be explained.
     def _find_preferred_device(self) -> Optional[int]:
-        if self._preferred_device_name is None:
-            return None
-        for index, info in enumerate(sd.query_devices()):
-            if (info['name'] == self._preferred_device_name
-                    and info.get('max_input_channels', 0) > 0
-                    and sd.query_hostapis(info['hostapi'])['name'] == self._preferred_hostapi):
-                return index
-        for hostapi in sd.query_hostapis():
-            if hostapi['name'] == self._preferred_hostapi and hostapi.get('default_input_device', -1) >= 0:
-                return hostapi['default_input_device']
-        return None
+        name = self._preferred_device_name
+        if name and audio_devices.find_microphone(name, self._preferred_hostapi) is None:
+            self.logger.info(f"Chosen microphone '{name}' is not connected; using the default until it is")
+        return audio_devices.resolve_microphone(name, self._preferred_hostapi)
 
     # Snapshot of the active microphones from the platform layer. None (macOS,
     # an unsupported OS, an unreadable registry) disables change detection.

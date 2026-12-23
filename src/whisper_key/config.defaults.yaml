@@ -284,10 +284,11 @@ audio: # Audio Recording Settings
 
     # Audio input device selection
     # "default" = Use system default microphone (default behavior)
-    # <device_id> = Specific device ID number (set automatically when changed via system tray)
+    # "<name>"  = A specific microphone by name, e.g. "Microphone (C922 Pro Stream Webcam)"
+    #             (saved automatically when changed via system tray)
     #
-    # Note: Device IDs are assigned by the operating system and may change if devices
-    # are plugged/unplugged. Use system tray to select device - it will save the ID here.
+    # A named microphone is used whenever it is connected. While it is unplugged the
+    # system default stands in, and the app switches back when it returns.
     input_device: "default"
 
     # Splice interior pauses out of the recording before transcribing.

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 try:
+    from whisper_key import audio_devices as devices_module
     from whisper_key import audio_recorder as recorder_module
 except ImportError:  # sounddevice/soxr missing: nothing to test against
     recorder_module = None
@@ -106,6 +107,7 @@ class StreamRecoveryTests(unittest.TestCase):
         fast_timings = {'STALL_SECONDS': 0.3, 'DEVICE_CHECK_SECONDS': 0.1,
                         'REOPEN_RETRY_SECONDS': 0.1, 'LOOP_SLEEP_MS': 20}
         patches = [mock.patch.object(recorder_module, 'sd', self.fake_sd),
+                   mock.patch.object(devices_module, 'sd', self.fake_sd),
                    mock.patch.object(recorder_module.AudioRecorder, '_read_endpoint_fingerprint',
                                      lambda _self: self.fingerprint)]
         patches += [mock.patch.object(recorder_module.AudioRecorder, name, value)
@@ -119,11 +121,12 @@ class StreamRecoveryTests(unittest.TestCase):
         if self.recorder:
             self.recorder.shutdown()
 
-    def make_recorder(self, device=None):
+    def make_recorder(self, device=None, preferred_host=None):
         vad_manager = mock.Mock()
         vad_manager.is_available.return_value = False
         self.recorder = recorder_module.AudioRecorder(on_vad_event=lambda _event: None,
-                                                      vad_manager=vad_manager, device=device)
+                                                      vad_manager=vad_manager, device=device,
+                                                      preferred_host=preferred_host)
         return self.recorder
 
     def wait_for(self, condition, timeout=3.0):
@@ -221,6 +224,50 @@ class StreamRecoveryTests(unittest.TestCase):
 
         self.assertTrue(self.wait_for_live_stream(3))
         self.assertEqual(recorder.device, 1)
+
+    def plug_in(self, *names):
+        self.fake_sd.names_after_reload = list(names)
+        self.fingerprint = frozenset(names)
+
+    def test_named_microphone_is_found_at_startup(self):
+        recorder = self.make_recorder("Desktop Microphone (AI-Micro)", "Windows WASAPI")
+        self.assertEqual(recorder.device, 1)
+
+    def test_named_microphone_plugged_in_after_startup_takes_over(self):
+        recorder = self.make_recorder("Webcam", "Windows WASAPI")
+        self.assertTrue(self.wait_for_live_stream(1))
+        self.assertEqual(recorder.device, 0)
+
+        self.plug_in("Microphone Array", "Desktop Microphone (AI-Micro)", "Webcam")
+
+        self.assertTrue(self.wait_for_live_stream(2))
+        self.assertEqual(recorder.device, 2)
+
+    def test_microphone_moved_to_another_usb_port_is_still_recognised(self):
+        self.fake_sd.device_names = ["Microphone Array", "Microphone (2- C922)"]
+        recorder = self.make_recorder("Microphone (C922)", "WASAPI")
+        self.assertEqual(recorder.device, 1)
+
+    def test_picking_the_stand_in_stops_the_original_taking_over(self):
+        recorder = self.make_recorder("Webcam", "Windows WASAPI")
+        self.assertTrue(self.wait_for_live_stream(1))
+        recorder.prefer_current_device()
+
+        self.plug_in("Webcam", "Microphone Array")
+
+        self.assertTrue(self.wait_for_live_stream(2))
+        self.assertEqual(recorder.device, 1)
+
+    def test_only_repeated_open_failures_are_announced(self):
+        for failures, expected_reports in ((1, 0), (2, 1)):
+            with self.subTest(failures=failures), \
+                    mock.patch.object(recorder_module.AudioRecorder, '_report_outage') as report_outage:
+                self.fake_sd.streams.clear()
+                self.fake_sd.open_failures_left = failures
+                recorder = self.make_recorder()
+                self.assertTrue(self.wait_for_live_stream(1))
+                recorder.shutdown()
+                self.assertEqual(report_outage.call_count, expected_reports)
 
     def test_open_failures_keep_retrying(self):
         self.fake_sd.open_failures_left = 5
