@@ -5,8 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Holds WHISPER_LOCAL_API_KEY=... (chmod 600); never put the key in this file
-EnvironmentFile=%h/.config/whisperkey/server.env
+# Holds WHISPER_LOCAL_API_KEY=... (chmod 600); never put the key in this file.
+# Adjust paths if XDG_CONFIG_HOME or XDG_DATA_HOME are set to custom locations.
+EnvironmentFile=%E/whisperkey/server.env
 # 0.0.0.0 listens on every interface; firewall the port to the LAN and do not
 # forward it on the router
 ExecStart=%h/.local/share/whisper-local/venv/bin/whisper-local --serve --serve-host 0.0.0.0 --serve-port 7777

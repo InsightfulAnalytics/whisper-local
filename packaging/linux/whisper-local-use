@@ -30,6 +30,11 @@ case "${1:-}" in
     ;;
 esac
 
+if ! systemctl --user cat "$on.service" &>/dev/null; then
+  echo "Service '$on.service' is not installed; refusing to switch dictation." >&2
+  exit 1
+fi
+
 # Stops the current backend's recording, then saves the new default.
 omarchy-dictation-use "$on"
 

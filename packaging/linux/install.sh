@@ -26,6 +26,11 @@ if ((${#missing[@]})); then
   exit 1
 fi
 
+if ! command -v uv >/dev/null 2>&1; then
+  echo "Install uv first (https://docs.astral.sh/uv/) and re-run this script." >&2
+  exit 1
+fi
+
 # The system Python, with its site-packages visible, so the tray can use the
 # system's PyGObject (it has no wheel). --seed adds pip for GPU onboarding.
 uv venv --quiet --allow-existing --seed --python /usr/bin/python3 --system-site-packages "$venv"
@@ -42,8 +47,19 @@ ln -sf "$venv/bin/whisper-local" "$bin/whisper-local"
 ln -sf "$venv/bin/whisper-local-ctl" "$bin/whisper-local-ctl"
 install -m755 "$here/omarchy-dictation-whisper-local" "$here/whisper-local-use" "$bin/"
 install -Dm644 "$here/shortcuts.lua" "$config/whisper-local/shortcuts.lua"
-install -Dm644 "$here/whisper-local.service" "$config/systemd/user/whisper-local.service"
-systemctl --user daemon-reload
+# Substitute the resolved XDG paths into the installed systemd user unit so
+# non-default XDG_DATA_HOME / XDG_CONFIG_HOME layouts match the venv location.
+unit_dir="$config/systemd/user"
+mkdir -p "$unit_dir"
+escaped_venv=$(printf '%s\n' "$venv" | sed 's/[&|\\]/\\&/g')
+escaped_config=$(printf '%s\n' "$config" | sed 's/[&|\\]/\\&/g')
+sed -e "s|%h/.local/share/whisper-local/venv|$escaped_venv|g" \
+    -e "s|%h/.config|$escaped_config|g" \
+    "$here/whisper-local.service" > "$unit_dir/whisper-local.service"
+chmod 644 "$unit_dir/whisper-local.service"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user daemon-reload || echo "Warning: systemctl --user daemon-reload failed; run it once a user systemd session is active." >&2
+fi
 
 # The Omarchy bar widget, linked rather than copied so it follows this checkout.
 # Adding it to the bar is left to the user (see README.md).

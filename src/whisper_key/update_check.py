@@ -10,6 +10,7 @@ import logging
 import threading
 from pathlib import Path
 
+from .safe_io import atomic_write_text
 from .utils import get_user_app_data_path, get_version
 
 logger = logging.getLogger(__name__)
@@ -61,14 +62,16 @@ def _check_in_background(notify_callback):
         latest_tag = data.get('tag_name', '').lstrip('v')
         if latest_tag and _is_newer(latest_tag, current):
             notify_callback(
-                f"Update available: v{latest_tag} — run: pip install --upgrade whisper-local"
+                f"Update available: v{latest_tag} - run: pip install --upgrade whisper-local"
             )
-        try:
-            last_file.write_text(today, encoding='utf-8')
-        except Exception:
-            pass
     except Exception as e:
         logger.debug(f"Update check failed: {e}")
+    finally:
+        # Always stamp today so transient network failures do not retry every launch.
+        try:
+            atomic_write_text(last_file, today)
+        except Exception:
+            pass
 
 
 # Compare two semver strings. Strips any pre-release/build suffix first — notably

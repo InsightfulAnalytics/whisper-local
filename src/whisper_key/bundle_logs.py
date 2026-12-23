@@ -20,44 +20,50 @@ from .utils import get_user_app_data_path, get_version
 logger = logging.getLogger(__name__)
 
 # Regex pairs applied to every file before zipping. Cover Windows, macOS, and
-# Linux user-directory shapes plus a broad RFC-5322-ish email matcher. Anything
-# more aggressive risks munging legitimate log content (file paths, IPs, etc.).
+# Linux user-directory shapes, URL creds, API tokens, and emails.
 _REDACTIONS = [
     (re.compile(r'(C:\\Users\\)([^\\]+)', re.IGNORECASE), r'\1<USER>'),
     (re.compile(r'(/Users/)([^/]+)'), r'\1<USER>'),
     (re.compile(r'(/home/)([^/]+)'), r'\1<USER>'),
-    # URL credentials (scheme://user:pass@host) — applied to EVERY bundled file, so
+    # URL credentials (scheme://user:pass@host) applied to EVERY bundled file, so
     # a custom Ollama endpoint with embedded creds is masked in doctor.txt and logs
     # too, not just user_settings.yaml (which _redact_yaml handles separately).
     (re.compile(r'(\bhttps?://)[^/\s:@]+:[^/\s@]+@', re.IGNORECASE), r'\1<REDACTED>@'),
     # Secret-ish query params.
     (re.compile(r'([?&](?:token|key|api[_-]?key|password|secret|access[_-]?token)=)[^&\s]+',
                 re.IGNORECASE), r'\1<REDACTED>'),
+    # Anthropic API keys and Authorization Bearer headers in logs/tracebacks.
+    (re.compile(r'\bsk-ant-[A-Za-z0-9_-]+'), '<REDACTED>'),
+    (re.compile(r'(\bBearer\s+)\S+', re.IGNORECASE), r'\1<REDACTED>'),
+    # Environment variable assignments leaking keys into logs or crash dumps.
+    (re.compile(r'(\b(?:WHISPER_LOCAL_API_KEY|ANTHROPIC_API_KEY)\s*[=:]\s*)("[^"]*"|\'[^\']*\'|[^\s]+)',
+                re.IGNORECASE), r'\1<REDACTED>'),
     (re.compile(r'\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b'), '<EMAIL>'),
 ]
 
-# Config fields that can carry personal or sensitive data. These are scrubbed
-# from user_settings.yaml specifically, because the bundle is meant to be
-# attached to public GitHub issues. Users routinely put names, codewords, and
-# occasionally secrets in hotwords; Ollama endpoints may embed user:pass or
-# ?token=; initial_prompt can contain private instructions.
-#  - hotwords:        a YAML list, possibly inline [a, b] or block over lines
-#  - endpoint:        scalar URL
-#  - initial_prompt:  scalar (possibly quoted) string
-#  - claude_api_key: scalar API key
-_YAML_REDACTIONS = [
-    # inline list form: hotwords: [a, b, c]
-    (re.compile(r'(^\s*hotwords\s*:\s*)\[[^\]]*\]', re.MULTILINE), r'\1[<REDACTED>]'),
-    # block list form: hotwords: followed by "- item" lines
-    (re.compile(r'(^\s*hotwords\s*:\s*)\n(\s*-\s.*\n?)+', re.MULTILINE), r'\1 [<REDACTED>]\n'),
-    (re.compile(r'(^\s*endpoint\s*:\s*).+$', re.MULTILINE), r'\1<REDACTED>'),
-    (re.compile(r'(^\s*initial_prompt\s*:\s*).+$', re.MULTILINE), r'\1<REDACTED>'),
-    (re.compile(r'(^\s*claude_api_key\s*:\s*).+$', re.MULTILINE), r'\1<REDACTED>'),
-]
+# Config keys whose values may carry personal context or credentials.
+_SENSITIVE_YAML_KEYS = frozenset({
+    'hotwords',
+    'endpoint',
+    'initial_prompt',
+    'claude_api_key',
+    'api_key',
+})
+
+_YAML_KEY_RE = re.compile(r'^(\s*)([A-Za-z0-9_-]+)(\s*:\s*)(.*)$')
+_BLOCK_SCALAR_RE = re.compile(r'^[|>][+-]?\d*(?:\s+#.*)?$')
+
+
+# Sort rotated logs numerically so app.log.1 is always kept before app.log.10.
+def _rotated_log_sort_key(path: Path) -> tuple:
+    suffix = path.name.rsplit('.', 1)[-1]
+    if suffix.isdigit():
+        return (0, int(suffix), path.name)
+    return (1, 0, path.name)
 
 
 # Build the diagnostic archive. If output_path is None, write to the cwd with
-# a timestamped name. Returns 0 always (the operation is opportunistic — partial
+# a timestamped name. Returns 0 always (the operation is opportunistic: partial
 # captures are still useful, so we keep going even if a sub-step fails).
 def bundle_logs(output_path: str = None) -> int:
     app_data = Path(get_user_app_data_path())
@@ -78,12 +84,13 @@ def bundle_logs(output_path: str = None) -> int:
         bundled.append('doctor.txt')
 
         log_path = app_data / 'app.log'
-        if log_path.exists():
+        if log_path.is_file():
             tail = _tail_lines(log_path, 500)
             zf.writestr('app.log', _redact(tail))
             bundled.append('app.log')
 
-        for older in sorted(app_data.glob('app.log.*'))[-2:]:
+        rotated = [p for p in app_data.glob('app.log.*') if p.is_file()]
+        for older in sorted(rotated, key=_rotated_log_sort_key)[:2]:
             try:
                 content = older.read_text(encoding='utf-8', errors='replace')
                 zf.writestr(older.name, _redact(content))
@@ -92,18 +99,22 @@ def bundle_logs(output_path: str = None) -> int:
                 pass
 
         settings = app_data / 'user_settings.yaml'
-        if settings.exists():
+        if settings.is_file():
             try:
                 raw = settings.read_text(encoding='utf-8', errors='replace')
-                zf.writestr('user_settings.yaml', _redact_yaml(_redact(raw)))
+                # Redact YAML structure first so multiline secrets remain intact
+                # while _redact_yaml locates their full spans.
+                zf.writestr('user_settings.yaml', _redact(_redact_yaml(raw)))
                 bundled.append('user_settings.yaml')
             except Exception:
                 pass
 
         crash_dir = app_data / 'crashes'
-        if crash_dir.exists():
+        if crash_dir.is_dir():
             cutoff = datetime.datetime.now() - datetime.timedelta(days=7)
-            for crash_file in sorted(crash_dir.iterdir())[-10:]:
+            crash_files = [p for p in crash_dir.iterdir() if p.is_file()]
+            crash_files.sort(key=lambda p: p.stat().st_mtime)
+            for crash_file in crash_files[-10:]:
                 try:
                     mtime = datetime.datetime.fromtimestamp(crash_file.stat().st_mtime)
                     if mtime < cutoff:
@@ -118,8 +129,8 @@ def bundle_logs(output_path: str = None) -> int:
     print(f"   {len(bundled)} files included:")
     for f in bundled:
         print(f"   • {f}")
-    print("\n   ℹ Redacted: usernames in paths, emails, and sensitive settings")
-    print("     (hotwords, Ollama endpoint, initial_prompt).")
+    print("\n   ℹ Redacted: usernames in paths, emails, bearer/API tokens, and sensitive settings")
+    print("     (hotwords, endpoint, initial_prompt, api_key, claude_api_key).")
     print("   ℹ Review the zip before sharing if you've enabled log_transcriptions.\n")
     return 0
 
@@ -134,34 +145,30 @@ def _build_about() -> str:
         f"Python: {sys.version}\n"
         f"Platform: {sys.platform}\n\n"
         "Contents:\n"
-        "  about.txt        — this file\n"
-        "  doctor.txt       — output of `whisper-local --doctor`\n"
-        "  app.log          — last ~500 lines of the main log (redacted)\n"
-        "  app.log.N        — last 2 rotated logs if present\n"
-        "  user_settings.yaml  — your settings (redacted)\n"
-        "  crashes/*        — last 10 crash reports from the past 7 days\n\n"
+        "  about.txt           this file\n"
+        "  doctor.txt          output of `whisper-local --doctor` (live API probe skipped)\n"
+        "  app.log             last ~500 lines of the main log (redacted)\n"
+        "  app.log.N           2 most recent rotated logs if present\n"
+        "  user_settings.yaml  your settings (redacted)\n"
+        "  crashes/*           last 10 crash reports from the past 7 days\n\n"
         "Privacy:\n"
-        "  Usernames in paths and any email-shaped strings have been replaced\n"
-        "  with placeholders. In user_settings.yaml, hotwords, the Ollama endpoint,\n"
-        "  and initial_prompt are masked with <REDACTED>. Transcript text is NOT in\n"
-        "  the log unless you enabled `logging.log_transcriptions: true`. Please\n"
-        "  review before sharing.\n"
+        "  Usernames in paths, bearer/API tokens, and email-shaped strings have been\n"
+        "  replaced with placeholders. In user_settings.yaml, hotwords, endpoint,\n"
+        "  initial_prompt, api_key, and claude_api_key are masked with <REDACTED>.\n"
+        "  Transcript text is NOT in the log unless you enabled\n"
+        "  `logging.log_transcriptions: true`. Please review before sharing.\n"
     )
 
 
-# Runs the existing --doctor flow and captures its stdout into a string so we
-# can embed it in the zip without invoking a subprocess.
+# Runs --doctor into a private StringIO without swapping global sys.stdout,
+# and skips live billed API probes so bundling logs never spends credits.
 def _capture_doctor() -> str:
     buf = io.StringIO()
-    old_stdout = sys.stdout
-    sys.stdout = buf
     try:
         from .doctor import run_doctor
-        run_doctor()
+        run_doctor(stream=buf, probe_live_apis=False)
     except Exception as e:
         buf.write(f"\n[bundle-logs: doctor crashed: {e}]\n")
-    finally:
-        sys.stdout = old_stdout
     return _redact(buf.getvalue())
 
 
@@ -176,17 +183,112 @@ def _tail_lines(path: Path, n: int) -> str:
         return f"[bundle-logs: could not read {path}: {e}]"
 
 
-# Applied to every file we put in the zip. Order doesn't matter — each pattern
-# operates on disjoint regions of typical log content.
+# Applied to every file we put in the zip. Order doesn't matter because each
+# pattern targets distinct sensitive shapes.
 def _redact(text: str) -> str:
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
     return text
 
 
-# Extra scrub applied only to user_settings.yaml: masks config fields that may
-# hold personal data or secrets (hotwords, Ollama endpoint, initial_prompt).
+# Counts whether a YAML quoted string opened on `value` remains unclosed on
+# the same line so multiline quoted secrets are skipped in full.
+def _has_unclosed_quote(value: str, quote_char: str) -> bool:
+    escaped = False
+    for ch in value[1:]:
+        if escaped:
+            escaped = False
+            continue
+        if quote_char == '"' and ch == '\\':
+            escaped = True
+            continue
+        if ch == quote_char:
+            return False
+    return True
+
+
+# Line-by-line YAML redactor that masks sensitive scalar, quoted/multiline,
+# flow-list, and block-list values while preserving valid YAML structure.
 def _redact_yaml(text: str) -> str:
-    for pattern, replacement in _YAML_REDACTIONS:
-        text = pattern.sub(replacement, text)
-    return text
+    lines = text.splitlines(keepends=True)
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.rstrip('\r\n')
+        newline = line[len(stripped):]
+        match = _YAML_KEY_RE.match(stripped)
+        if not match or match.group(2) not in _SENSITIVE_YAML_KEYS:
+            out.append(line)
+            i += 1
+            continue
+
+        indent, key, sep, rest = match.groups()
+        key_indent = len(indent)
+        value = rest.lstrip()
+
+        if key == 'hotwords':
+            if value.startswith('['):
+                # Flow list (possibly spanning multiple lines until ']').
+                out.append(f"{indent}{key}{sep}[<REDACTED>]{newline}")
+                i += 1
+                while ']' not in value and i < len(lines):
+                    value = lines[i]
+                    i += 1
+                continue
+            if value == '' or value.startswith('#'):
+                # Block list: consume indented items, blanks, and comments.
+                out.append(f"{indent}{key}{sep}[<REDACTED>]{newline}")
+                i += 1
+                while i < len(lines):
+                    nxt = lines[i].rstrip('\r\n')
+                    if not nxt.strip():
+                        out.append(lines[i])
+                        i += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip())
+                    if nxt_indent > key_indent or nxt.lstrip().startswith('-'):
+                        if nxt_indent == key_indent and not nxt.lstrip().startswith('-'):
+                            break
+                        i += 1
+                        continue
+                    break
+                continue
+
+        # Block scalar (|, >, |-, >+).
+        if _BLOCK_SCALAR_RE.match(value):
+            out.append(f"{indent}{key}{sep}\"<REDACTED>\"{newline}")
+            i += 1
+            while i < len(lines):
+                nxt = lines[i].rstrip('\r\n')
+                if not nxt.strip():
+                    i += 1
+                    continue
+                if len(nxt) - len(nxt.lstrip()) > key_indent:
+                    i += 1
+                    continue
+                break
+            continue
+
+        # Quoted scalar that may span multiple lines.
+        if value and value[0] in ('"', "'") and _has_unclosed_quote(value, value[0]):
+            quote_char = value[0]
+            out.append(f"{indent}{key}{sep}\"<REDACTED>\"{newline}")
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                i += 1
+                if quote_char in nxt:
+                    break
+            continue
+
+        # Single-line scalar (drops any trailing inline comment on the secret line).
+        if not value:
+            out.append(f"{indent}{key}{sep}{newline}")
+            i += 1
+            continue
+
+        out.append(f"{indent}{key}{sep}\"<REDACTED>\"{newline}")
+        i += 1
+
+    return ''.join(out)

@@ -23,16 +23,23 @@ if bridge then
   bridge:setvbuf("no")
 end
 
+local function close_bridge()
+  if bridge then
+    pcall(function() bridge:close() end)
+    bridge = nil
+  end
+end
+
 local function send(command)
   if bridge then
-    local ok = pcall(function()
-      bridge:write(command .. "\n")
-      bridge:flush()
-    end)
-    if ok then
+    -- Lua's file:write/flush return (nil, err) on EPIPE instead of raising,
+    -- so check their return values explicitly to reap the dead handle and fall back.
+    local wok = bridge:write(command .. "\n")
+    local fok = wok and bridge:flush()
+    if wok and fok then
       return
     end
-    bridge = nil
+    close_bridge()
   end
   -- No bridge (it failed to start or died): one process per command still works.
   hl.dispatch(hl.dsp.exec_cmd("whisper-local-ctl " .. command))

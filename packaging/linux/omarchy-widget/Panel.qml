@@ -34,13 +34,15 @@ Panel {
   // The app's tray item. Its menu is the panel's lower half, and whether it is
   // there says whether the app is running.
   readonly property var trayItem: {
+    if (!SystemTray.items || !SystemTray.items.values) return null
     var values = SystemTray.items.values
     for (var i = 0; i < values.length; i++) {
-      if (String(values[i].id) === "whisper-local") return values[i]
+      if (values[i] && String(values[i].id) === "whisper-local") return values[i]
     }
     return null
   }
   readonly property bool running: trayItem !== null
+  onTrayItemChanged: resetMenu()
 
   // ---- Recent dictations -----------------------------------------------------
 
@@ -68,10 +70,10 @@ Panel {
   // so the next thing to do is paste.
   function copyDictation(index) {
     var entry = recent[index]
-    if (!entry) return
+    if (!entry || !entry.text) return
     Quickshell.execDetached(["wl-copy", "--", entry.text])
     Quickshell.execDetached(["notify-send", "--app-name=Whisper Local", "--expire-time=2000",
-                             "Copied", Model.notificationPreview(entry.text, 80)])
+                             "--", "Copied", Model.notificationPreview(entry.text, 80)])
     root.close()
   }
 
@@ -113,8 +115,8 @@ Panel {
     var stack = submenuStack.slice()
     var top = stack.pop()
     submenuStack = stack
-    top.opener.destroy()
-    rowIndex = top.returnIndex
+    if (top && top.opener) top.opener.destroy()
+    rowIndex = Math.max(0, Math.min(Math.max(0, stops.length - 1), top ? top.returnIndex : 0))
     panelFlick.contentY = 0
     scrollCursorIntoView()
   }
@@ -124,7 +126,10 @@ Panel {
   function resetMenu() {
     var openers = submenuStack
     submenuStack = []
-    for (var i = openers.length - 1; i >= 0; i--) openers[i].opener.destroy()
+    for (var i = openers.length - 1; i >= 0; i--) {
+      if (openers[i] && openers[i].opener) openers[i].opener.destroy()
+    }
+    rowIndex = 0
   }
 
   function activateEntry(entry) {
@@ -154,9 +159,13 @@ Panel {
     }
     for (var j = 0; j < levelEntries.length; j++) {
       var entry = levelEntries[j]
-      if (!entry.isSeparator && entry.enabled) list.push({ kind: "menu", entry: entry })
+      if (entry && !entry.isSeparator && entry.enabled) list.push({ kind: "menu", entry: entry })
     }
     return list
+  }
+  onStopsChanged: {
+    if (stops.length === 0) rowIndex = 0
+    else if (rowIndex >= stops.length) rowIndex = stops.length - 1
   }
   readonly property var currentStop: cursorActive && stops.length > 0 ? stops[Math.min(rowIndex, stops.length - 1)] : null
 
@@ -208,7 +217,9 @@ Panel {
   function scrollCursorIntoView() {
     Qt.callLater(function() {
       var item = null
-      for (var i = 0; i < cursorRows.length && !item; i++) if (cursorRows[i].hasCursor) item = cursorRows[i]
+      for (var i = 0; i < cursorRows.length && !item; i++) {
+        if (cursorRows[i] && cursorRows[i].hasCursor) item = cursorRows[i]
+      }
       if (!item) return
       var margin = Style.space(6)
       var top = item.mapToItem(panelFlick.contentItem, 0, 0).y

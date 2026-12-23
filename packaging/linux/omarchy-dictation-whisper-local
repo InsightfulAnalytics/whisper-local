@@ -16,6 +16,8 @@ case "${1:-}" in
     if ((status == 3)); then
       notify-send -a "Whisper Local" "Whisper Local is starting" "Try again once it has loaded its model."
       systemctl --user start whisper-local.service
+    elif ((status != 0)); then
+      exit "$status"
     fi
     ;;
   stop)
