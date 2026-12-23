@@ -10,6 +10,8 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from .safe_io import downmix_to_mono
+
 
 class WhisperEngineCpp:
     def __init__(self,
@@ -40,7 +42,7 @@ class WhisperEngineCpp:
         self.language = None if language in (None, 'auto') else language
         self.beam_size = beam_size
         self.initial_prompt = initial_prompt or None
-        self.hotwords = hotwords or []
+        self.hotwords = [w.strip() for w in (hotwords or []) if isinstance(w, str) and w.strip()]
         self.task = task if task in ('transcribe', 'translate') else 'transcribe'
         self.log_transcriptions = log_transcriptions
         self.vad_manager = vad_manager
@@ -88,15 +90,30 @@ class WhisperEngineCpp:
                     print("   ✗ No speech detected, skipping transcription")
                     return None
 
-            if len(audio_data.shape) > 1:
-                audio_data = audio_data.flatten()
-            audio_data = audio_data.astype(np.float32)
+            # Downmix stereo to mono instead of interleaving L/R samples.
+            audio_data = downmix_to_mono(audio_data).astype(np.float32)
 
             kwargs = {}
             if self.language:
                 kwargs['language'] = self.language
             if self.task == 'translate':
                 kwargs['translate'] = True
+
+            # whisper.cpp has no separate hotwords parameter, so append cleaned
+            # hotwords to initial_prompt to bias spelling and terminology.
+            prompt_parts = []
+            if self.initial_prompt:
+                prompt_parts.append(self.initial_prompt.strip())
+            cleaned_hotwords = [w.strip() for w in (self.hotwords or []) if isinstance(w, str) and w.strip()]
+            if cleaned_hotwords:
+                prompt_parts.append(", ".join(cleaned_hotwords))
+            combined_prompt = " ".join(p for p in prompt_parts if p)
+            if combined_prompt:
+                kwargs['initial_prompt'] = combined_prompt
+
+            # pywhispercpp configures beam decoding through the beam_search dict.
+            if self.beam_size and self.beam_size > 1:
+                kwargs['beam_search'] = {'beam_size': int(self.beam_size), 'patience': -1.0}
 
             t0 = time.time()
             segments = self.model.transcribe(audio_data, **kwargs)

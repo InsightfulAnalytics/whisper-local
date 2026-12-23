@@ -15,32 +15,49 @@ class ContinuousStreamingRecognizer:
         self.recognizer = recognizer
         self.result_callback = result_callback
         self.last_text = ""
-        self._lock = threading.Lock()
+        # RLock serializes every recognizer/stream call against reset(),
+        # finalize(), and device swaps without deadlocking helper calls.
+        self._lock = threading.RLock()
         self.logger = logging.getLogger(__name__)
 
     def process_chunk(self, audio_chunk) -> None:
-        if not self.recognizer.is_loaded():
-            return
+        callback_args = None
+        with self._lock:
+            if not self.recognizer.is_loaded():
+                return
+            self.recognizer.process_chunk(audio_chunk)
+            callback_args = self._poll_results_locked()
 
-        self.recognizer.process_chunk(audio_chunk)
-        self._check_results()
+        # Invoke result_callback outside the lock so it cannot deadlock if it
+        # triggers reset() or finalize() on another path.
+        if callback_args is not None:
+            callback, text, is_final = callback_args
+            callback(text, is_final)
 
     def _check_results(self) -> None:
+        with self._lock:
+            callback_args = self._poll_results_locked()
+        if callback_args is not None:
+            callback, text, is_final = callback_args
+            callback(text, is_final)
+
+    # Reads partial result + endpoint state and resets on endpoint. Caller must
+    # hold self._lock. Returns (callback, text, is_final) or None.
+    def _poll_results_locked(self):
         text = self.recognizer.get_partial_result()
         is_endpoint = self.recognizer.is_endpoint()
+        text_changed = text and text != self.last_text
 
-        with self._lock:
-            text_changed = text and text != self.last_text
-
-            if is_endpoint:
-                if text and self.result_callback:
-                    self.result_callback(text, True)
-                self.recognizer.reset()
-                self.last_text = ""
-            elif text_changed:
-                self.last_text = text
-                if self.result_callback:
-                    self.result_callback(text, False)
+        if is_endpoint:
+            callback_args = (self.result_callback, text, True) if (text and self.result_callback) else None
+            self.recognizer.reset()
+            self.last_text = ""
+            return callback_args
+        if text_changed:
+            self.last_text = text
+            if self.result_callback:
+                return (self.result_callback, text, False)
+        return None
 
     def reset(self) -> None:
         with self._lock:
@@ -51,16 +68,17 @@ class ContinuousStreamingRecognizer:
     # phrase at the moment recording stopped) and reset. Used by streaming
     # commit-on-endpoint delivery to flush the final partial on stop.
     def finalize(self) -> str:
-        if not self.recognizer.is_loaded():
-            return ""
         with self._lock:
+            if not self.recognizer.is_loaded():
+                return ""
             text = self.recognizer.get_partial_result()
             self.recognizer.reset()
             self.last_text = ""
         return text or ""
 
     def set_recording_rate(self, rate: int) -> None:
-        self.recognizer.set_recording_rate(rate)
+        with self._lock:
+            self.recognizer.set_recording_rate(rate)
 
 
 class StreamingManager:

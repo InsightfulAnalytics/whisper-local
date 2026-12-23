@@ -51,6 +51,8 @@ import re
 import numpy as np
 from faster_whisper import WhisperModel
 
+from .safe_io import downmix_to_mono
+
 
 # Whisper is prompted with the hotword list, and on a stretch it can't hear as
 # speech it sometimes recites that list back on a loop: "...shown in the slices
@@ -65,13 +67,16 @@ ECHO_MIN_ITEMS = 4
 
 
 def strip_hotword_echo(text: str, hotwords: list) -> str:
-    if not text or not hotwords:
+    # Filter empty entries so an empty string cannot match between characters
+    # and strip punctuation from transcripts.
+    valid_hotwords = [w.strip() for w in (hotwords or []) if isinstance(w, str) and w.strip()]
+    if not text or not valid_hotwords:
         return text
 
     # Longest first so "Power Query" wins over a shorter overlapping hotword, and
     # any whitespace inside a multi-word hotword matches
     names = '|'.join(re.escape(word).replace(r'\ ', r'\s+')
-                     for word in sorted(hotwords, key=len, reverse=True))
+                     for word in sorted(valid_hotwords, key=len, reverse=True))
     item = rf'(?<![\w-])(?:{names})(?![\w-])'
     # The run takes the spaces either side with it, so a cut leaves one space
     run = re.compile(rf'[ \t]*{item}(?:[\s,.;]+{item}){{{ECHO_MIN_ITEMS - 1},}}[\s,.;]*',
@@ -106,8 +111,9 @@ class WhisperEngine:
         self.language = None if language == 'auto' else language
         self.beam_size = beam_size
         self.initial_prompt = initial_prompt or None
-        self.hotwords = ", ".join(hotwords) if hotwords else None
-        self.hotword_list = list(hotwords or [])
+        cleaned_hotwords = [w.strip() for w in (hotwords or []) if isinstance(w, str) and w.strip()]
+        self.hotwords = ", ".join(cleaned_hotwords) if cleaned_hotwords else None
+        self.hotword_list = cleaned_hotwords
         self.task = task if task in ('transcribe', 'translate') else 'transcribe'
         self.vad_filter = vad_filter
         self.model = None
@@ -263,11 +269,8 @@ class WhisperEngine:
                        
             start_time = time.time() # Time transcription for user feedback
             
-            # Prep audio for faster-whisper
-            if len(audio_data.shape) > 1:
-                audio_data = audio_data.flatten()
-            
-            audio_data = audio_data.astype(np.float32)
+            # Prep audio for faster-whisper (downmix stereo rather than interleaving)
+            audio_data = downmix_to_mono(audio_data).astype(np.float32)
             
             # vad_filter runs faster-whisper's Silero VAD to cut non-speech out
             # before decoding. The TEN VAD precheck above can't do this job: it only

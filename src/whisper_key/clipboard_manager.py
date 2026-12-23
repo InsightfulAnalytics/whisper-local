@@ -23,7 +23,8 @@ class ClipboardManager:
         self.auto_paste = auto_paste
         self.delivery_method = keyboard.validate_delivery_method(delivery_method)
         self.paste_hotkey = paste_hotkey
-        self.paste_keys = parse_hotkey(paste_hotkey)
+        # Strip whitespace around '+' tokens since utils.parse_hotkey() leaves spaces.
+        self.paste_keys = [key.strip() for key in parse_hotkey(paste_hotkey) if key.strip()]
         self.paste_pre_paste_delay = paste_pre_paste_delay
         self.paste_preserve_clipboard = paste_preserve_clipboard
         self.paste_clipboard_restore_delay = paste_clipboard_restore_delay

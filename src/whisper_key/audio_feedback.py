@@ -41,6 +41,9 @@ class AudioFeedback:
             self.logger.warning(f"Transcription complete sound file not found: {self.transcription_complete_sound_path}")
 
     def _play_sound_file_async(self, file_path: str):
+        if not file_path or not os.path.isfile(file_path):
+            return
+
         def play():
             try:
                 playsound(file_path, block=False, backend=SOUND_BACKEND)

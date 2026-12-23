@@ -38,6 +38,10 @@ DEFAULT_PORT = 7777
 # beyond any realistic audio upload (an hour of 16 kHz mono WAV is ~115 MB).
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 
+# Per-connection read timeout so a stalled or slow-loris client cannot tie up
+# a server worker thread indefinitely while sending request headers or body.
+REQUEST_TIMEOUT_SECONDS = 60
+
 # Shared secret for clients on other machines, sent as "Authorization: Bearer".
 # Read from the environment only, never from the synced settings file.
 API_KEY_ENV = 'WHISPER_LOCAL_API_KEY'
@@ -187,15 +191,19 @@ def _make_handler(engine, api_key: str = ''):
 
     class Handler(BaseHTTPRequestHandler):
 
+        # Applied automatically by StreamRequestHandler.setup() via socket.settimeout.
+        timeout = REQUEST_TIMEOUT_SECONDS
+
         def log_message(self, fmt, *args):
             logger.debug(f"[server] {self.address_string()} {fmt % args}")
 
         def do_GET(self):
-            if self.path.startswith(IDENTITY_PATH):
+            path = urlsplit(self.path).path
+            if path == IDENTITY_PATH:
                 self._identity()
-            elif self.path.startswith('/health'):
+            elif path == '/health':
                 self._json(200, {'status': 'ok'})
-            elif self.path.startswith('/v1/models'):
+            elif path == '/v1/models':
                 self._json(200, {
                     'object': 'list',
                     'data': [{'id': 'whisper-1', 'object': 'model', 'owned_by': 'whisper-local'}],
@@ -212,12 +220,16 @@ def _make_handler(engine, api_key: str = ''):
                 _discard_body(self)
                 self._json(401, {'error': {'message': 'Invalid or missing API key', 'type': 'invalid_api_key'}})
                 return
-            if not self.path.startswith('/v1/audio/transcriptions'):
+            path = urlsplit(self.path).path
+            if path != '/v1/audio/transcriptions':
                 self._json(404, {'error': {'message': 'Not found', 'type': 'not_found'}})
                 return
 
             try:
                 fields = _parse_multipart(self)
+            except TimeoutError:
+                self._json(408, {'error': {'message': 'Request body read timed out', 'type': 'timeout'}})
+                return
             except Exception as e:
                 self._json(400, {'error': {'message': f'Bad multipart: {e}', 'type': 'invalid_request_error'}})
                 return
@@ -241,8 +253,10 @@ def _make_handler(engine, api_key: str = ''):
                 old_lang = engine.language
                 old_prompt = engine.initial_prompt
                 try:
-                    if language and language != 'auto':
-                        engine.language = language
+                    # Honor explicit language='auto' by clearing the engine override
+                    # so Whisper auto-detects instead of reusing the server default.
+                    if language:
+                        engine.language = None if language.strip().lower() == 'auto' else language.strip()
                     if prompt:
                         engine.initial_prompt = prompt
                     text = engine.transcribe_audio(audio_array) or ''
@@ -315,7 +329,13 @@ def _parse_multipart(handler):
     fields = {}
 
     for chunk in raw.split(sep):
-        chunk = chunk.strip(b'\r\n')
+        # Strip AT MOST one leading CRLF (after the boundary line) and one
+        # trailing CRLF (before the next boundary). Using .strip(b'\r\n') would
+        # silently delete legitimate 0x0D/0x0A bytes at the end of binary audio.
+        if chunk.startswith(b'\r\n'):
+            chunk = chunk[2:]
+        if chunk.endswith(b'\r\n'):
+            chunk = chunk[:-2]
         if not chunk or chunk == b'--':
             continue
         try:
@@ -334,16 +354,30 @@ def _parse_multipart(handler):
                     break
             if not name:
                 continue
-            # Strip ONLY the trailing CRLF that separates the body from the next
-            # boundary. Do NOT strip trailing '-' — split(sep) already isolated
-            # this part, and the closing "--" lives in its own trailing chunk.
-            # Stripping '-' here silently truncated binary audio ending in 0x2D.
-            body = body[:-2] if body.endswith(b'\r\n') else body
+            # Do NOT strip trailing CRLF or '-' from body again: the single
+            # boundary CRLF was already removed from chunk above, so any
+            # remaining trailing bytes belong to the payload itself.
             entry = {'value': body.decode('utf-8', 'replace'), 'data': body}
             fields[name] = entry
         except Exception:
             continue
     return fields
+
+
+# Resamples audio to 16 kHz mono float32; raises on failure instead of silently
+# passing wrong-rate audio to Whisper (which produces garbled transcripts).
+def _resample_to_16k(audio, orig_sr: int):
+    import numpy as np
+    try:
+        import soxr
+    except ImportError as e:
+        logger.error(f"Cannot resample {orig_sr} Hz audio to 16000 Hz: soxr is not installed")
+        raise RuntimeError(f"Resampling from {orig_sr} Hz requires 'soxr'") from e
+    try:
+        return soxr.resample(audio, orig_sr, 16000).astype(np.float32)
+    except Exception as e:
+        logger.error(f"Resampling from {orig_sr} Hz to 16000 Hz failed: {e}")
+        raise RuntimeError(f"Failed to resample audio from {orig_sr} Hz to 16000 Hz: {e}") from e
 
 
 # Decode the uploaded audio bytes to a 16 kHz mono float32 numpy array (the
@@ -358,18 +392,14 @@ def _decode_audio(data: bytes):
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         if sr != 16000:
-            try:
-                import soxr
-                audio = soxr.resample(audio, sr, 16000).astype(np.float32)
-            except Exception:
-                pass
+            audio = _resample_to_16k(audio, sr)
         return audio.astype(np.float32)
     except ImportError:
         return _decode_wav_fallback(data)
 
 
 # Pure-stdlib WAV decoder used when soundfile (libsndfile) isn't available.
-# Handles 16-bit and 32-bit PCM mono/stereo WAVs — the realistic 99% case.
+# Handles 16-bit and 32-bit PCM mono/stereo WAVs - the realistic 99% case.
 def _decode_wav_fallback(data: bytes):
     import numpy as np
     import wave
@@ -388,9 +418,5 @@ def _decode_wav_fallback(data: bytes):
     if n_channels > 1:
         audio = audio.reshape(-1, n_channels).mean(axis=1)
     if sr != 16000:
-        try:
-            import soxr
-            audio = soxr.resample(audio, sr, 16000).astype(np.float32)
-        except Exception:
-            pass
+        audio = _resample_to_16k(audio, sr)
     return audio

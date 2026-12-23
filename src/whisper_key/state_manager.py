@@ -28,7 +28,7 @@ from typing import Optional
 
 import sounddevice as sd
 
-from .audio_recorder import AudioRecorder
+from .audio_recorder import AudioRecorder, PORTAUDIO_LOCK
 from .whisper_engine import WhisperEngine
 from .clipboard_manager import ClipboardManager
 from .system_tray import SystemTray
@@ -45,7 +45,7 @@ from .text_postprocess import postprocess
 from .stats import record_transcription
 from .audit_log import record as audit_record
 from .transcript_log import record_transcript
-from .platform import foreground
+from .platform import IS_MACOS, foreground
 from .level_overlay import LevelOverlay
 from .window_glow import WindowGlow
 from .indicators import RecordingIndicators
@@ -114,12 +114,14 @@ class StateManager:
         except Exception:
             pass
 
+        # Proxy level callback through self so overlays automatically follow
+        # audio_recorder replacements after microphone switches.
         overlay_cfg = self.config_manager.config.get('overlay', {}) or {}
         indicators = []
         if overlay_cfg.get('enabled', True):
             try:
                 pill = LevelOverlay(
-                    level_provider=self.audio_recorder.get_current_level,
+                    level_provider=self._get_current_audio_level,
                     click_through=overlay_cfg.get('click_through', True),
                     position=overlay_cfg.get('position', 'bottom-center'),
                 )
@@ -129,11 +131,17 @@ class StateManager:
                 self.logger.warning(f"Level overlay disabled: {e}")
         # Only where the compositor can restyle another app's window (Hyprland).
         if overlay_cfg.get('window_glow', True):
-            glow = WindowGlow(level_provider=self.audio_recorder.get_current_level)
+            glow = WindowGlow(level_provider=self._get_current_audio_level)
             if glow.available:
                 glow.start()
                 indicators.append(glow)
         self.indicators = RecordingIndicators(indicators) if indicators else None
+
+    def _get_current_audio_level(self) -> float:
+        recorder = self.audio_recorder
+        if recorder is None:
+            return 0.0
+        return recorder.get_current_level()
     
     def handle_max_recording_duration_reached(self, audio_data):
         self.logger.info("Max recording duration reached - starting transcription")
@@ -146,6 +154,11 @@ class StateManager:
             self._clear_streaming_display()
             print(f"⏰ Stopping recording after {timeout_seconds} seconds of silence...")
             audio_data = self.audio_recorder.stop_recording()
+            # Another thread may have already stopped or cancelled the recording;
+            # ignore None here so we do not clobber active transcription state.
+            if audio_data is None:
+                self.logger.info("VAD silence timeout ignored because no recording audio remained")
+                return
             self._transcription_pipeline(audio_data, use_auto_enter=False)
 
     # Called on the audio thread for each streaming result. Updates the overlay
@@ -156,8 +169,11 @@ class StateManager:
             if self._streaming_display_active:
                 print(f"\r   {text:<70}")
                 self._streaming_display_active = False
-            if self._streaming_delivery_active and self.streaming_delivery:
-                self.streaming_delivery.submit_final(text)
+            # Snapshot once to avoid TOCTOU AttributeError if another thread clears
+            # self.streaming_delivery between the truthy check and submit_final().
+            delivery = self.streaming_delivery
+            if self._streaming_delivery_active and delivery is not None:
+                delivery.submit_final(text)
         else:
             display_text = text if len(text) < 67 else "..." + text[-64:]
             print(f"\r   {display_text:<70}", end="", flush=True)
@@ -244,7 +260,7 @@ class StateManager:
         except Exception:
             self._rephrase_original_clipboard = ''
 
-        kb.send_hotkey('ctrl', 'c')
+        kb.send_hotkey('cmd' if IS_MACOS else 'ctrl', 'c')
         time.sleep(0.12)
         try:
             selection = pyperclip.paste()
@@ -392,7 +408,7 @@ class StateManager:
             if self.is_paused or self._continuous_aborted:
                 self.logger.info("Continuous mode: restart aborted")
                 return
-            if not self.audio_recorder.get_recording_status():
+            if self.can_start_recording():
                 self.logger.info("Continuous mode: auto-restarting recording")
                 self._begin_recording()
         threading.Thread(target=restart, daemon=True, name='continuous-restart').start()
@@ -449,7 +465,7 @@ class StateManager:
             import pyperclip
             from .platform import keyboard as kb
             original = pyperclip.paste()
-            kb.send_hotkey('ctrl', 'c')
+            kb.send_hotkey('cmd' if IS_MACOS else 'ctrl', 'c')
             time.sleep(0.08)
             selection = pyperclip.paste()
             try: pyperclip.copy(original)
@@ -642,18 +658,20 @@ class StateManager:
                 self.is_processing = False
                 pending_model = self._pending_model_change
                 pending_device = self._pending_device_change
+                # Clear atomically under the lock BEFORE running either switch so
+                # a new request arriving during execution is never wiped out.
+                self._pending_model_change = None
+                self._pending_device_change = None
 
             if pending_device:
                 device_id, device_name = pending_device
                 self.logger.info(f"Executing pending device change to: {device_name}")
                 self._execute_audio_device_change(device_id, device_name)
-                self._pending_device_change = None
 
             if pending_model:
                 self.logger.info(f"Executing pending model change to: {pending_model}")
                 print(f"🔄 Processing complete, now switching to [{pending_model}] model...")
                 self._execute_model_change(pending_model)
-                self._pending_model_change = None
 
             if not (pending_device or pending_model):
                 self.system_tray.update_state("idle")
@@ -721,19 +739,21 @@ class StateManager:
         with self._state_lock:
             old_state = self.is_model_loading
             self.is_model_loading = loading
-            
-            if old_state != loading:
-                if loading:
-                    self.system_tray.update_state("processing")
-                else:
-                    self.system_tray.update_state("idle")
+
+        # Invoke tray update outside _state_lock because rebuilding the menu
+        # queries PortAudio and calls back into StateManager.
+        if old_state != loading:
+            self.system_tray.update_state("processing" if loading else "idle")
     
     def is_transcription_recording(self) -> bool:
         return self.audio_recorder.get_recording_status() and not self._command_mode
 
     def can_start_recording(self) -> bool:
         with self._state_lock:
-            return not (self.is_processing or self.is_model_loading or self.audio_recorder.get_recording_status())
+            recorder = self.audio_recorder
+            finalizing = bool(recorder and getattr(recorder, 'is_finalizing', lambda: False)())
+            recording = bool(recorder and recorder.get_recording_status())
+            return not (self.is_processing or self.is_model_loading or recording or finalizing)
     
     def get_current_state(self) -> str:
         with self._state_lock:
@@ -746,7 +766,19 @@ class StateManager:
             else:
                 return "idle"
     
+    def _is_valid_model_key(self, model_key: str) -> bool:
+        if not isinstance(model_key, str) or not model_key.strip():
+            return False
+        registry = getattr(self.whisper_engine, 'registry', None)
+        if registry and getattr(registry, 'whisper_models', None):
+            return model_key in registry.whisper_models
+        return True
+
     def request_model_change(self, new_model_key: str) -> bool:
+        if not self._is_valid_model_key(new_model_key):
+            self.logger.warning(f"Rejected invalid model key: {new_model_key!r}")
+            return False
+
         current_state = self.get_current_state()
         
         if new_model_key == self.whisper_engine.model_key:
@@ -759,17 +791,16 @@ class StateManager:
         if current_state == "recording":
             print(f"🎤 Cancelling recording to switch to [{new_model_key}] model...")
             self.cancel_active_recording()
-            self._execute_model_change(new_model_key)
-            return True
+            return self._execute_model_change(new_model_key)
         
         if current_state == "processing":
             print(f"⏳ Queueing model change to [{new_model_key}] until transcription completes...")
-            self._pending_model_change = new_model_key
+            with self._state_lock:
+                self._pending_model_change = new_model_key
             return True
         
         if current_state == "idle":
-            self._execute_model_change(new_model_key)
-            return True
+            return self._execute_model_change(new_model_key)
         
         self.logger.warning(f"Unexpected state for model change: {current_state}")
         return False
@@ -778,7 +809,7 @@ class StateManager:
         self.config_manager.update_user_setting('clipboard', 'auto_paste', value)
         self.clipboard_manager.update_auto_paste(value)
 
-    def _execute_model_change(self, new_model_key: str):
+    def _execute_model_change(self, new_model_key: str) -> bool:
         def progress_callback(message: str):
             if "ready" in message.lower() or "already loaded" in message.lower():
                 print(f"✅ Successfully switched to [{new_model_key}] model")
@@ -794,12 +825,14 @@ class StateManager:
             self.set_model_loading(True)
             print(f"🔄 Switching to [{new_model_key}] model...")
             
-            self.whisper_engine.change_model(new_model_key, progress_callback)
+            result = self.whisper_engine.change_model(new_model_key, progress_callback)
+            return result is not False
             
         except Exception as e:
             self.logger.error(f"Failed to initiate model change: {e}")
             print(f"❌ Failed to change model: {e}")
             self.set_model_loading(False)
+            return False
 
     def _handle_rephrase(self, selection: str, instruction: str):
         import time
@@ -830,7 +863,7 @@ class StateManager:
         try:
             pyperclip.copy(polished)
             time.sleep(0.05)
-            kb.send_hotkey('ctrl', 'v')
+            kb.send_hotkey('cmd' if IS_MACOS else 'ctrl', 'v')
             time.sleep(0.2)
         finally:
             try:
@@ -956,7 +989,7 @@ class StateManager:
 
         if new_whisper.get('model') and new_whisper.get('model') != old_whisper.get('model'):
             try:
-                self._execute_model_change(new_whisper['model'])
+                self.request_model_change(new_whisper['model'])
             except Exception as e:
                 self.logger.error(f"Profile model change failed: {e}")
 
@@ -984,8 +1017,9 @@ class StateManager:
 
     def get_available_audio_hosts(self):
         try:
-            hostapis = sd.query_hostapis()
-            devices = sd.query_devices()
+            with PORTAUDIO_LOCK:
+                hostapis = sd.query_hostapis()
+                devices = sd.query_devices()
         except Exception as e:
             self.logger.error(f"Failed to query audio hosts: {e}")
             return []
@@ -1037,7 +1071,23 @@ class StateManager:
         self.system_tray.refresh_menu()
         return True
 
+    def _is_valid_audio_device_id(self, device_id) -> bool:
+        if device_id is None or device_id == -1:
+            return True
+        if not isinstance(device_id, int):
+            return False
+        try:
+            with PORTAUDIO_LOCK:
+                info = sd.query_devices(device_id)
+            return info.get('max_input_channels', 0) > 0
+        except Exception:
+            return False
+
     def request_audio_device_change(self, device_id: int, device_name: str):
+        if not self._is_valid_audio_device_id(device_id):
+            self.logger.warning(f"Rejected invalid audio device id: {device_id!r}")
+            return False
+
         current_state = self.get_current_state()
 
         if device_id == self.audio_recorder.device:
@@ -1046,67 +1096,88 @@ class StateManager:
         if current_state == "recording":
             print(f"🎤 Cancelling recording to switch audio device...")
             self.cancel_active_recording()
-            self._execute_audio_device_change(device_id, device_name)
-            return True
+            return self._execute_audio_device_change(device_id, device_name)
 
         if current_state == "processing":
             print(f"⏳ Queueing audio device change until transcription completes...")
-            self._pending_device_change = (device_id, device_name)
+            with self._state_lock:
+                self._pending_device_change = (device_id, device_name)
             return True
 
         if current_state == "idle":
-            self._execute_audio_device_change(device_id, device_name)
-            return True
+            return self._execute_audio_device_change(device_id, device_name)
 
         self.logger.warning(f"Unexpected state for device change: {current_state}")
         return False
 
-    def _execute_audio_device_change(self, device_id: int, device_name: str):
+    def _execute_audio_device_change(self, device_id: int, device_name: str) -> bool:
         try:
             print(f"🎤 Switching to: {device_name}")
 
-            channels = self.audio_recorder.channels
-            dtype = self.audio_recorder.dtype
-            max_duration = self.audio_recorder.max_duration
-            on_max_duration = self.audio_recorder.on_max_duration_reached
-            vad_manager = self.audio_recorder.vad_manager
-            streaming_manager = self.audio_recorder.streaming_manager
-            on_streaming_result = self.audio_recorder.on_streaming_result
+            old_recorder = self.audio_recorder
+            old_device = old_recorder.device
+            channels = old_recorder.channels
+            dtype = old_recorder.dtype
+            max_duration = old_recorder.max_duration
+            on_max_duration = old_recorder.on_max_duration_reached
+            vad_manager = old_recorder.vad_manager
+            streaming_manager = old_recorder.streaming_manager
+            on_streaming_result = old_recorder.on_streaming_result
 
             audio_cfg = self.config_manager.config.get('audio') or {}
             noise_cfg = audio_cfg.get('noise_suppression') or {}
-            new_recorder = AudioRecorder(
-                on_vad_event=self.handle_vad_event,
-                channels=channels,
-                dtype=dtype,
-                max_duration=max_duration,
-                on_max_duration_reached=on_max_duration,
-                vad_manager=vad_manager,
-                streaming_manager=streaming_manager,
-                on_streaming_result=on_streaming_result,
-                device=device_id if device_id != -1 else None,
-                noise_suppression_config=noise_cfg,
-                trim_long_pauses=audio_cfg.get('trim_long_pauses', False),
-                debug_save_wav=audio_cfg.get('debug_save_wav', False),
-            )
 
-            # Shut the old recorder down before dropping the reference. Without this
-            # its capture thread keeps running with an open InputStream on the
-            # previous device, and the WASAPI host fallback makes device switches
-            # routine rather than rare.
-            old_recorder = self.audio_recorder
-            self.audio_recorder = new_recorder
-            if old_recorder is not None and old_recorder is not new_recorder:
+            # Shut down the old recorder BEFORE creating the new one so two
+            # InputStreams never overlap or race on PortAudio reload/native state.
+            if old_recorder is not None:
                 try:
                     old_recorder.shutdown()
                 except Exception as e:
                     self.logger.warning(f"Old audio recorder did not shut down cleanly: {e}")
 
+            try:
+                new_recorder = AudioRecorder(
+                    on_vad_event=self.handle_vad_event,
+                    channels=channels,
+                    dtype=dtype,
+                    max_duration=max_duration,
+                    on_max_duration_reached=on_max_duration,
+                    vad_manager=vad_manager,
+                    streaming_manager=streaming_manager,
+                    on_streaming_result=on_streaming_result,
+                    device=device_id if device_id != -1 else None,
+                    noise_suppression_config=noise_cfg,
+                    trim_long_pauses=audio_cfg.get('trim_long_pauses', False),
+                    debug_save_wav=audio_cfg.get('debug_save_wav', False),
+                )
+            except Exception:
+                # Best-effort restore on the previous device so dictation stays usable.
+                self.logger.warning(f"Failed to open new audio device {device_id}; attempting restore of {old_device}")
+                restored = AudioRecorder(
+                    on_vad_event=self.handle_vad_event,
+                    channels=channels,
+                    dtype=dtype,
+                    max_duration=max_duration,
+                    on_max_duration_reached=on_max_duration,
+                    vad_manager=vad_manager,
+                    streaming_manager=streaming_manager,
+                    on_streaming_result=on_streaming_result,
+                    device=old_device,
+                    noise_suppression_config=noise_cfg,
+                    trim_long_pauses=audio_cfg.get('trim_long_pauses', False),
+                    debug_save_wav=audio_cfg.get('debug_save_wav', False),
+                )
+                self.audio_recorder = restored
+                raise
+
+            self.audio_recorder = new_recorder
             print(f"✅ Successfully switched audio device to: {device_name}")
+            return True
 
         except Exception as e:
             self.logger.error(f"Failed to change audio device: {e}")
             print(f"❌ Failed to switch audio device: {e}")
+            return False
 
     def _initialize_audio_host(self):
         try:
@@ -1181,35 +1252,37 @@ class StateManager:
 
     def _device_matches_host(self, device_id: int, host_name: str) -> bool:
         try:
-            device_info = sd.query_devices(device_id)
-            host_info = sd.query_hostapis(device_info['hostapi'])
+            with PORTAUDIO_LOCK:
+                device_info = sd.query_devices(device_id)
+                host_info = sd.query_hostapis(device_info['hostapi'])
             return host_info['name'].lower() == host_name.lower()
         except Exception:
             return False
 
     def _get_default_device_for_host(self, host_name: str) -> Optional[int]:
         try:
-            target_index = None
-            target_host = None
-            hostapis = sd.query_hostapis()
-            for idx, host in enumerate(hostapis):
-                if host['name'].lower() == host_name.lower():
-                    target_index = idx
-                    target_host = host
-                    break
-            else:
-                return None
+            with PORTAUDIO_LOCK:
+                target_index = None
+                target_host = None
+                hostapis = sd.query_hostapis()
+                for idx, host in enumerate(hostapis):
+                    if host['name'].lower() == host_name.lower():
+                        target_index = idx
+                        target_host = host
+                        break
+                else:
+                    return None
 
-            default_input = target_host.get('default_input_device', -1)
-            if default_input is not None and default_input >= 0:
-                device_info = sd.query_devices(default_input)
-                if device_info.get('max_input_channels', 0) > 0:
-                    return default_input
+                default_input = target_host.get('default_input_device', -1)
+                if default_input is not None and default_input >= 0:
+                    device_info = sd.query_devices(default_input)
+                    if device_info.get('max_input_channels', 0) > 0:
+                        return default_input
 
-            all_devices = sd.query_devices()
-            for idx, device in enumerate(all_devices):
-                if device['hostapi'] == target_index and device.get('max_input_channels', 0) > 0:
-                    return idx
+                all_devices = sd.query_devices()
+                for idx, device in enumerate(all_devices):
+                    if device['hostapi'] == target_index and device.get('max_input_channels', 0) > 0:
+                        return idx
         except Exception as e:
             self.logger.error(f"Failed to determine default device for host {host_name}: {e}")
 
@@ -1217,7 +1290,8 @@ class StateManager:
 
     def _get_device_name(self, device_id: int) -> str:
         try:
-            device_info = sd.query_devices(device_id)
+            with PORTAUDIO_LOCK:
+                device_info = sd.query_devices(device_id)
             return device_info.get('name', f"Device {device_id}")
         except Exception:
             return f"Device {device_id}"

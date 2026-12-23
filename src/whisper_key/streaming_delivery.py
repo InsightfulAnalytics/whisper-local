@@ -73,9 +73,17 @@ class StreamingDelivery:
             if item is None:  # sentinel → drain complete, exit
                 break
             try:
-                self._deliver_fn(item)
-                with self._lock:
-                    self._delivered_text += item
+                # ClipboardManager.deliver_transcription() returns False instead of
+                # raising on failure; treat explicit False as a failed segment so
+                # undelivered text is never logged to history/stats.
+                result = self._deliver_fn(item)
+                if result is False:
+                    logger.warning("Streaming segment delivery returned False")
+                    with self._lock:
+                        self._had_failure = True
+                else:
+                    with self._lock:
+                        self._delivered_text += item
             except Exception:
                 logger.exception("Streaming segment delivery failed")
                 with self._lock:

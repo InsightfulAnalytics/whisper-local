@@ -43,6 +43,13 @@ class ModelRegistry:
         return ["official", "custom"]
 
     def get_hf_cache_path(self) -> str:
+        # Respect Hugging Face cache overrides before falling back to ~/.cache.
+        hf_hub_cache = os.environ.get('HF_HUB_CACHE')
+        if hf_hub_cache:
+            return hf_hub_cache
+        hf_home = os.environ.get('HF_HOME')
+        if hf_home:
+            return os.path.join(hf_home, 'hub')
         userprofile = os.environ.get('USERPROFILE')
         if userprofile:
             return os.path.join(userprofile, '.cache', 'huggingface', 'hub')
@@ -82,11 +89,32 @@ class ModelRegistry:
         if not os.path.exists(snapshots_dir):
             return None
 
-        snapshots = os.listdir(snapshots_dir)
-        if not snapshots:
+        # Prefer refs/main so an older stale snapshot is not selected arbitrarily.
+        ref_main = os.path.join(model_dir, 'refs', 'main')
+        if os.path.isfile(ref_main):
+            try:
+                revision = open(ref_main, 'r', encoding='utf-8').read().strip()
+                if revision:
+                    candidate = os.path.join(snapshots_dir, revision)
+                    if os.path.isdir(candidate):
+                        return candidate
+            except OSError as e:
+                self.logger.debug(f"Could not read refs/main for {key}: {e}")
+
+        # Fall back to the most recently modified snapshot directory.
+        candidates = []
+        for name in os.listdir(snapshots_dir):
+            path = os.path.join(snapshots_dir, name)
+            if os.path.isdir(path):
+                try:
+                    candidates.append((os.path.getmtime(path), path))
+                except OSError:
+                    continue
+        if not candidates:
             return None
 
-        return os.path.join(snapshots_dir, snapshots[0])
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
 
     def get_streaming_model_path(self, key: str) -> Optional[tuple]:
         model = self.streaming_models.get(key)

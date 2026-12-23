@@ -5,8 +5,9 @@
 # transforms or hotkey config change. Backed by the platform.hotkeys layer.
 
 import logging
+import threading
 
-from .platform import hotkeys
+from .platform import IS_MACOS, hotkeys
 from .state_manager import StateManager
 
 class HotkeyListener:
@@ -28,6 +29,11 @@ class HotkeyListener:
         self.keys_armed = True
         self.is_listening = False
         self.is_paused = False
+        # Guards quick-tap rephrase presses where release arrives during the
+        # 120 ms clipboard copy sleep inside start_rephrase_recording().
+        self._rephrase_lock = threading.Lock()
+        self._rephrase_starting = False
+        self._rephrase_release_pending = False
         self.logger = logging.getLogger(__name__)
 
         self._setup_hotkeys()
@@ -140,6 +146,7 @@ class HotkeyListener:
 
     def _push_to_talk_released(self):
         self.logger.info("Push-to-talk key released")
+        self.keys_armed = True
         self.state_manager.stop_recording()
 
     def _stop_key_pressed(self):
@@ -178,12 +185,72 @@ class HotkeyListener:
     def _rephrase_hotkey_pressed(self):
         self.logger.info(f"Rephrase hotkey pressed: {self.rephrase_hotkey}")
         self.keys_armed = False
-        self.state_manager.start_rephrase_recording()
+        with self._rephrase_lock:
+            self._rephrase_starting = True
+            self._rephrase_release_pending = False
+        try:
+            self.state_manager.start_rephrase_recording()
+        finally:
+            with self._rephrase_lock:
+                self._rephrase_starting = False
+                should_stop = self._rephrase_release_pending
+                self._rephrase_release_pending = False
+            if should_stop:
+                self.logger.info("Rephrase key was released during startup copy; stopping recording")
+                self.state_manager.stop_recording()
 
     def _rephrase_hotkey_released(self):
         self.logger.info("Rephrase hotkey released")
         self.keys_armed = True
+        with self._rephrase_lock:
+            if self._rephrase_starting:
+                self._rephrase_release_pending = True
+                return
         self.state_manager.stop_recording()
+
+    # Runs NSEvent monitor registration/teardown on the main thread on macOS,
+    # since AppKit requires monitor mutations on the main run loop.
+    def _run_on_hotkey_thread(self, fn):
+        if IS_MACOS and threading.current_thread() is not threading.main_thread():
+            try:
+                from PyObjCTools import AppHelper
+            except ImportError:
+                self.logger.debug("PyObjCTools.AppHelper unavailable; invoking hotkey update on current thread")
+                fn()
+                return
+            done = threading.Event()
+            error_holder = []
+
+            def wrapper():
+                try:
+                    fn()
+                except Exception as exc:
+                    error_holder.append(exc)
+                finally:
+                    done.set()
+
+            AppHelper.callAfter(wrapper)
+            done.wait(timeout=2.0)
+            if error_holder:
+                raise error_holder[0]
+            return
+        fn()
+
+    # Re-registers either only the pause hotkey (when paused) or all bindings.
+    def _reregister_active_bindings(self):
+        if self.is_paused:
+            pause_key = (self.pause_hotkey or '').lower().strip()
+            bindings = [b for b in self.hotkey_bindings if pause_key and b[0] == pause_key]
+        else:
+            bindings = self.hotkey_bindings
+
+        def apply():
+            hotkeys.stop()
+            if bindings:
+                hotkeys.register(bindings)
+                hotkeys.start()
+
+        self._run_on_hotkey_thread(apply)
 
     def _pause_hotkey_pressed(self):
         self.is_paused = not self.is_paused
@@ -192,11 +259,7 @@ class HotkeyListener:
             print("\n⏸  Whisper Local hotkeys PAUSED. Press again to resume.")
             self.state_manager.set_paused(True)
             try:
-                hotkeys.stop()
-                bindings_only_pause = [b for b in self.hotkey_bindings if b[0] == self.pause_hotkey.lower().strip()]
-                if bindings_only_pause:
-                    hotkeys.register(bindings_only_pause)
-                    hotkeys.start()
+                self._reregister_active_bindings()
             except Exception as e:
                 self.logger.error(f"Failed to reduce to pause-only: {e}")
         else:
@@ -204,9 +267,7 @@ class HotkeyListener:
             print("\n▶  Whisper Local hotkeys RESUMED.")
             self.state_manager.set_paused(False)
             try:
-                hotkeys.stop()
-                hotkeys.register(self.hotkey_bindings)
-                hotkeys.start()
+                self._reregister_active_bindings()
             except Exception as e:
                 self.logger.error(f"Failed to restore hotkeys: {e}")
 
@@ -219,8 +280,18 @@ class HotkeyListener:
             return
 
         try:
-            hotkeys.register(self.hotkey_bindings)
-            hotkeys.start()
+            def do_start():
+                if self.is_paused:
+                    pause_key = (self.pause_hotkey or '').lower().strip()
+                    bindings = [b for b in self.hotkey_bindings if pause_key and b[0] == pause_key]
+                    if bindings:
+                        hotkeys.register(bindings)
+                        hotkeys.start()
+                else:
+                    hotkeys.register(self.hotkey_bindings)
+                    hotkeys.start()
+
+            self._run_on_hotkey_thread(do_start)
             self.is_listening = True
 
         except Exception as e:
@@ -232,7 +303,7 @@ class HotkeyListener:
             return
 
         try:
-            hotkeys.stop()
+            self._run_on_hotkey_thread(hotkeys.stop)
             self.is_listening = False
             self.logger.info("Hotkey listener stopped")
 
@@ -253,9 +324,9 @@ class HotkeyListener:
         setattr(self, setting, value)
         self.logger.info(f"Changed {setting}: {old_value} -> {value}")
 
-        self.stop_listening()
         self._setup_hotkeys()
-        self.start_listening()
+        if self.is_listening:
+            self._reregister_active_bindings()
 
     def is_active(self) -> bool:
         return self.is_listening
@@ -266,8 +337,8 @@ class HotkeyListener:
         self.transforms_manager.reload_if_changed()
         self.logger.info("Re-registering hotkeys to pick up transform changes")
         try:
-            self.stop_listening()
             self._setup_hotkeys()
-            self.start_listening()
+            if self.is_listening:
+                self._reregister_active_bindings()
         except Exception as e:
             self.logger.error(f"Failed to refresh transform hotkeys: {e}")
