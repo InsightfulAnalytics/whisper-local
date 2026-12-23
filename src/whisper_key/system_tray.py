@@ -465,7 +465,7 @@ class SystemTray:
         success = self.state_manager.request_audio_device_change(device_id, device_name)
 
         if success:
-            self.config_manager.update_user_setting('audio', 'input_device', device_id)
+            self.config_manager.update_user_setting('audio', 'input_device', device_name)
             self.icon.menu = self._create_menu()
         else:
             self.logger.warning(f"Request to change audio device to {device_id} was not accepted")

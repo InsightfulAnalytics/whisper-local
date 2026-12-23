@@ -260,6 +260,7 @@ def _section_audio(out: _DoctorOutput) -> int:
 
     try:
         import sounddevice as sd
+        from .audio_devices import find_microphone, resolve_microphone
         from .config_manager import ConfigManager
         cfg = ConfigManager(quiet=True).get_audio_config()
         configured_host = cfg.get('host')
@@ -276,7 +277,11 @@ def _section_audio(out: _DoctorOutput) -> int:
         except Exception:
             pass
 
-        device_index = _resolve_host_default_input(configured_host) if configured_host else None
+        chosen_name = cfg.get('input_device') or 'default'
+        device_index = resolve_microphone(chosen_name, configured_host)
+        if chosen_name != 'default' and find_microphone(chosen_name, configured_host) is None:
+            Check("Chosen microphone").warn(
+                f"{chosen_name} is not connected; the default stands in").print(out)
         if device_index is None:
             if os_default is None:
                 raise RuntimeError("No input audio device found")
@@ -285,7 +290,7 @@ def _section_audio(out: _DoctorOutput) -> int:
             Check("Host API").info(f"{os_host}  (auto-selected)").print(out)
         else:
             in_use = sd.query_devices(device_index)
-            Check("Default input device").ok(
+            Check("Input device").ok(
                 f"{in_use.get('name', '?')}  (device {device_index})").print(out)
             Check("Host API (configured)").info(
                 f"{configured_host}  (OS default host: {os_host})").print(out)
@@ -304,37 +309,6 @@ def _section_audio(out: _DoctorOutput) -> int:
 
     out.write()
     return failures
-
-
-# Mirrors StateManager._get_default_device_for_host. The app opens the configured
-# host API's default input, so that is the device --doctor must report on.
-def _resolve_host_default_input(host_name: str):
-    try:
-        import sounddevice as sd
-
-        target_index = None
-        target_host = None
-        for idx, host in enumerate(sd.query_hostapis()):
-            # Substring match: config.defaults.yaml documents bare "WASAPI" as legal,
-            # while the host reports itself as "Windows WASAPI".
-            if host_name.lower() in host['name'].lower() or host['name'].lower() in host_name.lower():
-                target_index = idx
-                target_host = host
-                break
-        if target_host is None:
-            return None
-
-        default_input = target_host.get('default_input_device', -1)
-        if default_input is not None and default_input >= 0:
-            if sd.query_devices(default_input).get('max_input_channels', 0) > 0:
-                return default_input
-
-        for idx, device in enumerate(sd.query_devices()):
-            if device['hostapi'] == target_index and device.get('max_input_channels', 0) > 0:
-                return idx
-    except Exception:
-        return None
-    return None
 
 
 # Windows endpoint DSP ("Audio enhancements") sits between the microphone and the

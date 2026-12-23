@@ -11,6 +11,7 @@ Open-source fork of [PinW/whisper-key-local](https://github.com/PinW/whisper-key
 | **Entry Point** | `main.py` | Component initialization, signal handling | logging, threading |
 | **State Coordination** | `state_manager.py` | Component orchestration & workflow | threading, logging |
 | **Audio Capture** | `audio_recorder.py` | Microphone recording & audio buffering | sounddevice, numpy |
+| **Microphone Lookup** | `audio_devices.py` | Finds the chosen microphone by name, with the host default as stand-in | sounddevice |
 | **Audio Feedback** | `audio_feedback.py` | Recording event sound notifications | playsound3 |
 | **Speech Recognition** | `whisper_engine.py` | Audio transcription using AI | faster-whisper |
 | **Model Management** | `model_registry.py` | Whisper model registry & cache detection | faster-whisper |

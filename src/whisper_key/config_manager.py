@@ -577,6 +577,11 @@ def _resolve_hotkey_conflicts(config, default_config, stop_key, auto_send_key, r
 def validate_config(config, default_config, logger):
     _validate_numeric_range(config, default_config, 'audio.max_duration', logger, min_val=0)
 
+    # A device number (the old format) may by now belong to another device
+    input_device = _get_config_value_at_path(config, 'audio.input_device')
+    if not isinstance(input_device, str):
+        _set_to_default(config, default_config, 'audio.input_device', input_device, logger)
+
     _validate_numeric_range(config, default_config, 'vad.vad_onset_threshold', logger, min_val=0.0, max_val=1.0)
     _validate_numeric_range(config, default_config, 'vad.vad_offset_threshold', logger, min_val=0.0, max_val=1.0)
     _validate_numeric_range(config, default_config, 'vad.vad_min_speech_duration', logger, min_val=0.001, max_val=5.0)

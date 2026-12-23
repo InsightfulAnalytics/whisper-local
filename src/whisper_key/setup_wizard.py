@@ -37,9 +37,9 @@ def run_wizard() -> int:
     try:
         overrides.setdefault('whisper', {})['model'] = _ask_model()
         overrides.setdefault('hotkey', {})['recording_mode'] = _ask_mode()
-        mic_id = _ask_mic()
-        if mic_id is not None:
-            overrides.setdefault('audio', {})['input_device'] = mic_id
+        mic_name = _ask_mic()
+        if mic_name is not None:
+            overrides.setdefault('audio', {})['input_device'] = mic_name
 
         print(f"\n{BOLD}Summary{RESET}")
         print(f"  model:          {overrides['whisper']['model']}")
@@ -94,6 +94,8 @@ def _ask_mode() -> str:
     return 'push_to_talk'
 
 
+# Returns the chosen microphone's name ("default" for the system default), or
+# None when there is nothing to choose from.
 def _ask_mic():
     try:
         import sounddevice as sd
@@ -103,9 +105,13 @@ def _ask_mic():
     print(f"\n{BOLD}3. Which microphone?{RESET}")
     devices = []
     try:
-        for idx, d in enumerate(sd.query_devices()):
+        # Windows lists each microphone once per host API, and MME cuts names
+        # short. The app uses WASAPI there, so only WASAPI names would match.
+        hosts = [host['name'] for host in sd.query_hostapis()]
+        for d in sd.query_devices():
             if d.get('max_input_channels', 0) > 0:
-                devices.append((idx, d['name']))
+                if platform.system() != 'Windows' or 'WASAPI' in hosts[d['hostapi']]:
+                    devices.append(d['name'])
     except Exception:
         return None
 
@@ -121,7 +127,7 @@ def _ask_mic():
 
     displayed = devices[:12]
     print(f"  0. system default  {DIM}({default_name}){RESET}")
-    for i, (idx, name) in enumerate(displayed, 1):
+    for i, name in enumerate(displayed, 1):
         print(f"  {i}. {name}")
 
     choice = input(f"\nChoose 0-{len(displayed)} [default: 0]: ").strip()
@@ -130,7 +136,7 @@ def _ask_mic():
     try:
         idx = int(choice) - 1
         if 0 <= idx < len(displayed):
-            return displayed[idx][0]
+            return displayed[idx]
     except ValueError:
         pass
     print(f"{DIM}Invalid choice '{choice}', using system default.{RESET}")
