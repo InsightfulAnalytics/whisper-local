@@ -901,10 +901,11 @@ class PostprocessHotReloadTests(unittest.TestCase):
                 cm = cm_mod.ConfigManager(quiet=True)
                 self.assertFalse(cm.get_postprocess_config().get('strip_filler_words'))
                 sp = os.path.join(d, 'user_settings.yaml')
-                base = cm._postprocess_mtime or os.path.getmtime(sp)
+                base_ns = os.stat(sp).st_mtime_ns
                 with open(sp, 'w', encoding='utf-8') as f:
                     YAML().dump({'postprocess': {'strip_filler_words': True}}, f)
-                os.utime(sp, (base + 10, base + 10))  # guarantee a newer mtime
+                newer_ns = base_ns + 10 * 10**9  # guarantee a newer mtime
+                os.utime(sp, ns=(newer_ns, newer_ns))
                 self.assertTrue(cm.get_postprocess_config().get('strip_filler_words'))
 
 
