@@ -11,6 +11,7 @@ import logging
 import threading
 from pathlib import Path
 
+from .safe_io import atomic_write_text
 from .utils import get_user_app_data_path
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ def load_transcripts() -> list:
                     continue
                 try:
                     obj = json.loads(line)
-                    if obj.get('text'):
+                    if isinstance(obj, dict) and obj.get('text'):
                         entries.append(obj)
                 except json.JSONDecodeError:
                     pass
@@ -79,14 +80,14 @@ def load_transcripts() -> list:
     return list(reversed(entries))
 
 
-# Cap the journal at roughly _MAX_ENTRIES. We allow it to grow to 1.2× before
-# truncating to amortise the cost — counting lines on every write would dominate
+# Cap the journal at roughly _MAX_ENTRIES. We allow it to grow to 1.2x before
+# truncating to amortise the cost - counting lines on every write would dominate
 # the actual transcription work.
 def _maybe_rotate(path: Path):
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
         if len(lines) > _MAX_ENTRIES * 1.2:
             trimmed = lines[-_MAX_ENTRIES:]
-            path.write_text('\n'.join(trimmed) + '\n', encoding='utf-8')
+            atomic_write_text(path, '\n'.join(trimmed) + '\n')
     except Exception:
         pass

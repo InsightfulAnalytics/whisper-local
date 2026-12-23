@@ -44,13 +44,21 @@ def handle_gpu_failure(error, config_manager):
     logging.getLogger(__name__).error(f"GPU model load failed: {error}")
     print(f"\n{BOLD_RED}GPU acceleration failed:{RESET} {error}\n")
 
-    choice = prompt_choice(
-        "GPU recovery",
-        [
-            ("Re-run GPU setup", "Reinstall GPU packages and restart"),
-            ("Fall back to CPU", "Continue this session using CPU"),
-        ],
-    )
+    try:
+        choice = prompt_choice(
+            "GPU recovery",
+            [
+                ("Re-run GPU setup", "Reinstall GPU packages and restart"),
+                ("Fall back to CPU", "Continue this session using CPU"),
+            ],
+        )
+    except (KeyboardInterrupt, EOFError):
+        print("\nGPU recovery cancelled.\n")
+        return
+
+    if choice == -1:
+        print("\nGPU recovery cancelled.\n")
+        return
 
     if choice == INSTALL_GPU:
         config_manager.update_user_setting('onboarding', 'gpu', 'pending')
@@ -90,27 +98,34 @@ RUNTIME_LABELS = {
 
 
 def _prompt_enable_manually_installed_gpu(gpu_class, gpu_name, config_manager):
-    choice = prompt_choice(
-        "GPU acceleration available",
-        [
-            (
-                "Enable GPU in config",
-                "Use manually installed GPU setup"
-            ),
-            (
-                "Skip for now",
-                "Use CPU this session"
-            ),
-            (
-                "Use CPU only",
-                "Don't ask again"
-            ),
-        ],
-        subtitle=f"Use {gpu_name} for fast transcription?",
-    )
+    try:
+        choice = prompt_choice(
+            "GPU acceleration available",
+            [
+                (
+                    "Enable GPU in config",
+                    "Use manually installed GPU setup"
+                ),
+                (
+                    "Skip for now",
+                    "Use CPU this session"
+                ),
+                (
+                    "Use CPU only",
+                    "Don't ask again"
+                ),
+            ],
+            subtitle=f"Use {gpu_name} for fast transcription?",
+        )
+    except (KeyboardInterrupt, EOFError):
+        print("\nGPU setup cancelled; config unchanged.\n")
+        return
 
     print()
 
+    if choice == -1:
+        print("GPU setup cancelled; config unchanged.\n")
+        return
     if choice == INSTALL_GPU:
         config_manager.update_user_setting('whisper', 'device', 'cuda')
         config_manager.update_user_setting('whisper', 'compute_type', 'float16')
@@ -127,27 +142,34 @@ def _prompt_and_install(gpu_class, gpu_name, config_manager):
     sizes = GPU_SIZES.get(gpu_class, {'download': '1 GB', 'disk': '1 GB'})
     runtime = RUNTIME_LABELS.get(gpu_class, 'GPU')
 
-    choice = prompt_choice(
-        "GPU acceleration available",
-        [
-            (
-                f"Setup GPU, install {runtime}",
-                f"{sizes['download']} download, {sizes['disk']} disk space"
-            ),
-            (
-                "Skip for now",
-                "Use CPU this session"
-            ),
-            (
-                "Use CPU only",
-                "Don't ask again"
-            ),
-        ],
-        subtitle=f"Use {gpu_name} for fast transcription?",
-    )
+    try:
+        choice = prompt_choice(
+            "GPU acceleration available",
+            [
+                (
+                    f"Setup GPU, install {runtime}",
+                    f"{sizes['download']} download, {sizes['disk']} disk space"
+                ),
+                (
+                    "Skip for now",
+                    "Use CPU this session"
+                ),
+                (
+                    "Use CPU only",
+                    "Don't ask again"
+                ),
+            ],
+            subtitle=f"Use {gpu_name} for fast transcription?",
+        )
+    except (KeyboardInterrupt, EOFError):
+        print("\nGPU setup cancelled; config unchanged.\n")
+        return
 
     print()
 
+    if choice == -1:
+        print("GPU setup cancelled; config unchanged.\n")
+        return
     if choice == INSTALL_GPU:
         _install_gpu_packages(gpu_class, gpu_name, config_manager)
     elif choice == NEVER_ASK:
@@ -195,27 +217,34 @@ def _install_gpu_packages(gpu_class, gpu_name, config_manager):
 
 
 def _prompt_rdna1(gpu_name, config_manager):
-    choice = prompt_choice(
-        "GPU acceleration available",
-        [
-            (
-                "Open setup guide in browser",
-                "RDNA 1 GPUs require manual setup"
-            ),
-            (
-                "Skip for now",
-                "Use CPU transcription for this session"
-            ),
-            (
-                "Use CPU only",
-                "Don't ask again"
-            ),
-        ],
-        subtitle=f"Use {gpu_name} for fast transcription?",
-    )
+    try:
+        choice = prompt_choice(
+            "GPU acceleration available",
+            [
+                (
+                    "Open setup guide in browser",
+                    "RDNA 1 GPUs require manual setup"
+                ),
+                (
+                    "Skip for now",
+                    "Use CPU transcription for this session"
+                ),
+                (
+                    "Use CPU only",
+                    "Don't ask again"
+                ),
+            ],
+            subtitle=f"Use {gpu_name} for fast transcription?",
+        )
+    except (KeyboardInterrupt, EOFError):
+        print("\nGPU setup cancelled; config unchanged.\n")
+        return
 
     print()
 
+    if choice == -1:
+        print("GPU setup cancelled; config unchanged.\n")
+        return
     if choice == INSTALL_GPU:
         webbrowser.open(RDNA1_SETUP_URL)
         print(f"   Setup guide: {RDNA1_SETUP_URL}")

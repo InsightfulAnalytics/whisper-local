@@ -13,6 +13,7 @@ from typing import List, Optional
 
 from ruamel.yaml import YAML
 
+from .safe_io import atomic_write_yaml, file_lock
 from .utils import get_user_app_data_path
 
 logger = logging.getLogger(__name__)
@@ -43,20 +44,29 @@ def add_word(word: str) -> bool:
         return False
     user_path = Path(get_user_app_data_path()) / USER_SETTINGS
     yaml = YAML()
-    if user_path.exists():
-        with open(user_path, encoding='utf-8') as f:
-            data = yaml.load(f) or {}
-    else:
-        data = {}
-    whisper = data.setdefault('whisper', {})
-    current = list(whisper.get('hotwords') or [])
-    if word in current:
-        print(f"   '{word}' already in dictionary")
-        return False
-    current.append(word)
-    whisper['hotwords'] = current
-    with open(user_path, 'w', encoding='utf-8') as f:
-        yaml.dump(data, f)
+    yaml.preserve_quotes = True
+    with file_lock(user_path):
+        if user_path.exists():
+            with open(user_path, encoding='utf-8') as f:
+                data = yaml.load(f)
+            if data is None:
+                data = {}
+        else:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{user_path} does not contain a YAML mapping")
+        whisper = data.get('whisper')
+        if not isinstance(whisper, dict):
+            whisper = {}
+            data['whisper'] = whisper
+        raw_hotwords = whisper.get('hotwords')
+        current = list(raw_hotwords) if isinstance(raw_hotwords, list) else []
+        if word in current:
+            print(f"   '{word}' already in dictionary")
+            return False
+        current.append(word)
+        whisper['hotwords'] = current
+        atomic_write_yaml(user_path, data, yaml_instance=yaml, lock=False)
     print(f"   ✓ Added '{word}' to whisper.hotwords ({len(current)} total)")
     return True
 
@@ -69,18 +79,28 @@ def remove_word(word: str) -> bool:
     if not user_path.exists():
         return False
     yaml = YAML()
-    with open(user_path, encoding='utf-8') as f:
-        data = yaml.load(f) or {}
-    whisper = data.get('whisper') or {}
-    current = list(whisper.get('hotwords') or [])
-    if word not in current:
-        print(f"   '{word}' not found in dictionary")
-        return False
-    current.remove(word)
-    whisper['hotwords'] = current
-    data['whisper'] = whisper
-    with open(user_path, 'w', encoding='utf-8') as f:
-        yaml.dump(data, f)
+    yaml.preserve_quotes = True
+    with file_lock(user_path):
+        if not user_path.exists():
+            return False
+        with open(user_path, encoding='utf-8') as f:
+            data = yaml.load(f)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{user_path} does not contain a YAML mapping")
+        whisper = data.get('whisper')
+        if not isinstance(whisper, dict):
+            print(f"   '{word}' not found in dictionary")
+            return False
+        raw_hotwords = whisper.get('hotwords')
+        current = list(raw_hotwords) if isinstance(raw_hotwords, list) else []
+        if word not in current:
+            print(f"   '{word}' not found in dictionary")
+            return False
+        current.remove(word)
+        whisper['hotwords'] = current
+        atomic_write_yaml(user_path, data, yaml_instance=yaml, lock=False)
     print(f"   ✓ Removed '{word}' from dictionary ({len(current)} left)")
     return True
 
@@ -188,7 +208,7 @@ def show_add_word_dialog():
         logger.info("Tkinter unavailable for add-word dialog")
         return
 
-    root = tk.Tk()
+    root = tk.Tk(className='WhisperLocalDictionary')
     root.title("Whisper Local — Add Word")
     root.configure(bg='#0d1117')
     try:

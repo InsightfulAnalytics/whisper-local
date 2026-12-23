@@ -8,9 +8,11 @@ import threading
 
 logger = logging.getLogger(__name__)
 
-# Singleton — re-opening the window just raises the existing one.
+# Singleton - re-opening the window just raises the existing one.
+# _opening reserves the slot under _lock before the thread creates tk.Tk().
 _lock = threading.Lock()
 _instance = None
+_opening = False
 
 
 # Public entry point. By default the window runs on a daemon thread so the
@@ -18,41 +20,62 @@ _instance = None
 # closed: `--history` needs that, because the window is the whole process there
 # and a daemon thread dies the moment the process exits.
 def show_history(block=False):
-    global _instance
+    global _instance, _opening
     with _lock:
-        try:
-            if _instance and _instance.winfo_exists():
-                _instance.lift()
-                _instance.focus_force()
-                return
-        except Exception:
-            pass
+        if _opening:
+            return
+        if _instance is not None:
+            try:
+                if _instance.winfo_exists():
+                    _instance.lift()
+                    _instance.focus_force()
+                    return
+            except Exception:
+                pass
+            _instance = None
+        _opening = True
 
     def _run():
-        global _instance
+        global _instance, _opening
+        root = None
         try:
-            import tkinter as tk
-            import pyperclip
-        except ImportError:
-            logger.warning("Tkinter not available for history window")
-            return
+            try:
+                import tkinter as tk
+                import pyperclip
+            except ImportError:
+                logger.warning("Tkinter not available for history window")
+                return
 
+            root = _run_with_tk(tk, pyperclip)
+        except Exception as e:
+            logger.warning(f"History window failed: {e}")
+        finally:
+            with _lock:
+                if root is not None and _instance is root:
+                    _instance = None
+                _opening = False
+
+    def _run_with_tk(tk, pyperclip):
+        global _instance, _opening
         from .transcript_log import load_transcripts
         all_entries = load_transcripts()
 
-        root = tk.Tk()
+        root = tk.Tk(className='WhisperLocalHistory')
         with _lock:
             _instance = root
+            _opening = False
 
         # Reset the singleton on close so a later open creates a fresh root
         # instead of probing a destroyed one.
         def _clear_ref():
             global _instance
             with _lock:
-                _instance = None
+                if _instance is root:
+                    _instance = None
+
         root.protocol("WM_DELETE_WINDOW", lambda: (_clear_ref(), root.destroy()))
 
-        root.title("Transcript History — Whisper Local")
+        root.title("Transcript History - Whisper Local")
         root.geometry("680x520")
         root.configure(bg='#0d1117')
         root.resizable(True, True)
@@ -180,12 +203,15 @@ def show_history(block=False):
         search_var.trace_add('write', lambda *_: _refresh(search_var.get()))
 
         if not all_entries:
-            status_var.set('No transcripts yet — start dictating!')
+            status_var.set('No transcripts yet - start dictating!')
         else:
             _refresh()
 
-        root.mainloop()
-        _clear_ref()
+        try:
+            root.mainloop()
+        finally:
+            _clear_ref()
+        return root
 
     if block:
         _run()

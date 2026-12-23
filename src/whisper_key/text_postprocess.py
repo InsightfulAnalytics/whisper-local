@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import urllib.parse
 
 logger = logging.getLogger(__name__)
@@ -107,11 +108,65 @@ def postprocess(text: str, config: dict) -> str:
 # only words the model may delete are filler sounds and a word said twice by
 # mistake ("can can"). Any other edit rejects the whole polish.
 _DISPOSABLE_WORDS = frozenset({'um', 'umm', 'uh', 'uhh', 'uhm', 'er', 'erm', 'hmm', 'mm'})
-_SPOKEN_WORD = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)*")
+
+
+# True for scripts written without spaces between words (Han, Hiragana,
+# Katakana, Hangul, CJK Compatibility/Extensions), where each character must be
+# checked individually so deletions or substitutions cannot slip past the guard.
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x30FF      # Hiragana + Katakana
+        or 0x31F0 <= cp <= 0x31FF   # Katakana Phonetic Extensions
+        or 0x3400 <= cp <= 0x4DBF   # CJK Unified Ideographs Extension A
+        or 0x4E00 <= cp <= 0x9FFF   # CJK Unified Ideographs
+        or 0xAC00 <= cp <= 0xD7AF   # Hangul Syllables
+        or 0xF900 <= cp <= 0xFAFF   # CJK Compatibility Ideographs
+        or 0x20000 <= cp <= 0x2EBEF # CJK Unified Ideographs Extensions B-F
+    )
+
+
+# True for characters that belong to a spoken word token in any Unicode script
+# (letters, numbers, and combining marks used by Hindi, Arabic, Hebrew, NFD Latin).
+def _is_word_char(ch: str) -> bool:
+    cat = unicodedata.category(ch)
+    return cat[0] in ('L', 'N', 'M')
+
+
+# Tokenizes text into (token, start, end) spans using Unicode categories so
+# Latin (with accents), Cyrillic, Arabic, Devanagari, and CJK are all guarded.
+def _spoken_word_spans(text: str) -> list:
+    norm = unicodedata.normalize('NFC', text).lower().replace('\u2019', "'")
+    spans = []
+    n = len(norm)
+    i = 0
+    while i < n:
+        ch = norm[i]
+        if _is_cjk_char(ch):
+            spans.append((ch, i, i + 1))
+            i += 1
+            continue
+        if _is_word_char(ch) and not unicodedata.category(ch).startswith('M'):
+            start = i
+            i += 1
+            while i < n:
+                cur = norm[i]
+                if _is_cjk_char(cur):
+                    break
+                if _is_word_char(cur):
+                    i += 1
+                elif cur == "'" and i + 1 < n and _is_word_char(norm[i + 1]) and not _is_cjk_char(norm[i + 1]):
+                    i += 1
+                else:
+                    break
+            spans.append((norm[start:i], start, i))
+            continue
+        i += 1
+    return spans
 
 
 def _spoken_words(text: str) -> list:
-    return _SPOKEN_WORD.findall(text.lower().replace('’', "'"))
+    return [tok for tok, _s, _e in _spoken_word_spans(text)]
 
 
 def _polish_is_safe(before: str, after: str) -> bool:
@@ -154,7 +209,11 @@ _ADDED_MARK_SLACK = 3
 # how many gaps the polished text has in all
 def _added_punctuated_gaps(before: str, after: str) -> tuple:
     def punctuated(text):
-        gaps = _SPOKEN_WORD.split(text.lower().replace('’', "'"))[1:-1]
+        norm = unicodedata.normalize('NFC', text).lower().replace('\u2019', "'")
+        spans = _spoken_word_spans(norm)
+        if len(spans) < 2:
+            return 0, 0
+        gaps = [norm[spans[i][2]:spans[i + 1][1]] for i in range(len(spans) - 1)]
         return sum(1 for gap in gaps if _CLAUSE_MARK.search(gap)), len(gaps)
 
     marked_before, _ = punctuated(before)
@@ -458,8 +517,17 @@ def _provider(cfg: dict) -> str:
     return 'claude' if name == 'claude' else 'ollama'
 
 
+def _normalize_ollama_endpoint(endpoint: str) -> str:
+    cleaned = str(endpoint or 'http://127.0.0.1:11434').strip().rstrip('/')
+    if not cleaned:
+        return 'http://127.0.0.1:11434'
+    if '://' not in cleaned:
+        cleaned = f'http://{cleaned}'
+    return cleaned
+
+
 def _ollama_generate(prompt: str, cfg: dict) -> str:
-    endpoint = cfg.get('endpoint', 'http://localhost:11434').rstrip('/')
+    endpoint = _normalize_ollama_endpoint(cfg.get('endpoint', 'http://127.0.0.1:11434'))
     model = cfg.get('model', 'llama3.2')
 
     payload = {
@@ -496,9 +564,12 @@ def _ollama_generate(prompt: str, cfg: dict) -> str:
 # directly: system proxy settings, which urlopen would honour, do not apply.
 def _post_json(url: str, payload: dict, connect_timeout: float, read_timeout: float) -> dict:
     parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ValueError(f"Invalid endpoint URL: {url!r}")
+    port = parts.port
     connection_class = (http.client.HTTPSConnection if parts.scheme == 'https'
                         else http.client.HTTPConnection)
-    connection = connection_class(parts.hostname, parts.port, timeout=connect_timeout)
+    connection = connection_class(parts.hostname, port, timeout=connect_timeout)
     try:
         try:
             connection.connect()
