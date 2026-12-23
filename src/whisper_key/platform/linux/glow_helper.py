@@ -76,6 +76,7 @@ class GlowOverlay:
         self.accent = glow_shape.DEFAULT_ACCENT
         self.band = None
         self.monitors = []
+        self.last_monitors_query = 0.0
         self.clock_start = time.monotonic()
         self.phases = glow_shape.Phases(0.0, 0.0, 0.0)
         self.last_frame = 0.0
@@ -136,8 +137,18 @@ class GlowOverlay:
             return GLib.SOURCE_REMOVE
 
         window = self._query('j/activewindow') or {}
-        if not self.monitors or window.get('monitor') not in {m.get('id') for m in self.monitors}:
+        monitor_id = window.get('monitor')
+        known_ids = {m.get('id') for m in self.monitors}
+        now = time.monotonic()
+        # Avoid polling j/monitors at 12.5 Hz on empty workspaces where monitor_id is None.
+        need_monitors = (
+            not self.monitors
+            or (monitor_id is not None and monitor_id not in known_ids)
+            or (monitor_id is None and now - self.last_monitors_query >= 1.0)
+        )
+        if need_monitors:
             self.monitors = self._query('j/monitors') or []
+            self.last_monitors_query = now
         band = glow_shape.band_rect(window, self.monitors)
         if band != self.band:
             self._place(band)

@@ -28,23 +28,38 @@ logger = logging.getLogger(__name__)
 
 # Reset user settings to defaults while PRESERVING whisper.hotwords, which live
 # inside user_settings.yaml. The reset dialog promises the dictionary survives, so
-# we can't just delete the file. Module-level (not a Tk closure) so it's testable.
+# parse errors abort loudly instead of wiping the file. Module-level so it's testable.
 def reset_settings_preserving_hotwords(settings_path) -> list:
     from ruamel.yaml import YAML
     import os
-    preserved = []
-    if os.path.exists(settings_path):
-        try:
+    from .safe_io import atomic_write_yaml, file_lock
+
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    with file_lock(settings_path):
+        preserved = []
+        if os.path.exists(settings_path):
             with open(settings_path, encoding='utf-8') as f:
-                existing = YAML().load(f) or {}
-            preserved = list((existing.get('whisper') or {}).get('hotwords') or [])
-        except Exception:
-            preserved = []
-        os.remove(settings_path)
-    if preserved:
-        with open(settings_path, 'w', encoding='utf-8') as f:
-            YAML().dump({'whisper': {'hotwords': preserved}}, f)
-    return preserved
+                existing = yaml.load(f)
+            if existing is None:
+                existing = {}
+            if not isinstance(existing, dict):
+                raise ValueError(f"{settings_path} does not contain a YAML mapping; refusing to reset")
+            whisper = existing.get('whisper')
+            if isinstance(whisper, dict):
+                raw_hw = whisper.get('hotwords')
+                if isinstance(raw_hw, list):
+                    preserved = list(raw_hw)
+            if preserved:
+                atomic_write_yaml(
+                    settings_path,
+                    {'whisper': {'hotwords': preserved}},
+                    yaml_instance=yaml,
+                    lock=False,
+                )
+            else:
+                os.remove(settings_path)
+        return preserved
 
 BG = '#0d1117'
 BG2 = '#161b22'
@@ -69,7 +84,7 @@ def run_settings_window():
     from .config_manager import ConfigManager
     cm = ConfigManager(quiet=True)
 
-    root = tk.Tk()
+    root = tk.Tk(className='WhisperLocalSettings')
     root.title("Whisper Local — Settings")
     root.geometry("600x680")
     root.minsize(560, 560)
@@ -116,10 +131,11 @@ def run_settings_window():
     row_index = {}
     _TAB_COUNTER['n'] = 0
 
-    _build_general_tab(nb, cm, vars_, row_index)
-    _build_audio_tab(nb, cm, vars_, row_index)
-    _build_hotkeys_tab(nb, cm, vars_, row_index)
-    _build_postprocess_tab(nb, cm, vars_, row_index)
+    tabs = []
+    tabs.append(_build_general_tab(nb, cm, vars_, row_index))
+    tabs.append(_build_audio_tab(nb, cm, vars_, row_index))
+    tabs.append(_build_hotkeys_tab(nb, cm, vars_, row_index))
+    tabs.append(_build_postprocess_tab(nb, cm, vars_, row_index))
 
     sep = tk.Frame(root, bg=SEP, height=1)
     sep.pack(fill='x', padx=8)
@@ -128,13 +144,21 @@ def run_settings_window():
     bottom.pack(fill='x', padx=8, pady=8)
 
     def save():
-        _save_all(cm, vars_)
+        errors = _save_all(cm, vars_)
+        if errors:
+            messagebox.showwarning(
+                "Invalid settings skipped",
+                "Some numeric fields were invalid and were not saved:\n\n"
+                + "\n".join(f"- {err}" for err in errors),
+                parent=root,
+            )
+            return
         messagebox.showinfo(
             "Saved",
             "Settings saved.\n\n"
-            "• Formatting / post-processing changes apply on your next dictation.\n"
-            "• Hotkey, model, and audio-device changes take effect after you "
-            "restart Whisper Local (tray → Restart).",
+            "- Formatting / post-processing changes apply on your next dictation.\n"
+            "- Hotkey, model, and audio-device changes take effect after you "
+            "restart Whisper Local (tray -> Restart).",
             parent=root,
         )
         root.destroy()
@@ -221,13 +245,15 @@ def run_settings_window():
               bg=BG3, fg=FG, relief='flat',
               padx=18, pady=5, font=('Segoe UI', 9)).pack(side='right')
 
-    # Snapshot each row widget's real pack geometry now, while everything is laid
-    # out exactly as the builders intended. The search filter restores from this
-    # instead of guessing at padx/pady (footnotes and note-rows differ), and
-    # re-packs in creation order so filtering never reshuffles rows.
+    # Snapshot ALL children of every tab's inner frame (rows, notes, separators,
+    # footnotes) in original creation order so clearing the search box restores
+    # the exact initial layout without pushing rows below separators/footnotes.
+    tab_children = []
     pack_specs = {}
-    for rec in row_index.values():
-        for w in rec['widgets']:
+    for tab in tabs:
+        children = list(tab['inner'].winfo_children())
+        tab_children.extend(children)
+        for w in children:
             try:
                 info = {k: v for k, v in w.pack_info().items() if k != 'in'}
                 pack_specs[w] = info
@@ -242,29 +268,32 @@ def run_settings_window():
 
     def on_search(*_):
         query = search_var.get().lower().strip()
-        # Forget everything first, then re-pack the visible rows in their original
-        # creation order — guarantees stable ordering regardless of match set.
-        for rec in row_index.values():
-            for w in rec['widgets']:
-                try: w.pack_forget()
-                except Exception: pass
+        # Forget every child widget in each tab first (including separators and
+        # footnotes) so re-packing preserves exact original ordering.
+        for w in tab_children:
+            try:
+                w.pack_forget()
+            except Exception:
+                pass
 
         if not query:
             hint_var.set('')
-            for rec in row_index.values():
-                for w in rec['widgets']:
-                    _show(w)
+            for w in tab_children:
+                _show(w)
             return
 
         matched_count = 0
         matched_tabs = set()
+        visible_widgets = set()
         for path, rec in row_index.items():
             haystack = (path + ' ' + rec.get('label', '')).lower()
             if query in haystack:
                 matched_count += 1
                 matched_tabs.add(rec['tab_index'])
-                for w in rec['widgets']:
-                    _show(w)
+                visible_widgets.update(rec['widgets'])
+        for w in tab_children:
+            if w in visible_widgets:
+                _show(w)
         if matched_tabs:
             try:
                 nb.select(min(matched_tabs))
@@ -401,6 +430,14 @@ def _v(cfg, *path, default=''):
     return obj if obj is not None else default
 
 
+def _defaults(cm):
+    return getattr(cm, '_defaults_baseline', None) or {}
+
+
+def _default_val(cm, *path, fallback=''):
+    return _v(_defaults(cm), *path, default=fallback)
+
+
 def _build_general_tab(nb, cm, vars_, row_index):
     import tkinter as tk
     tab = _frame(nb, 'General', row_index)
@@ -408,105 +445,110 @@ def _build_general_tab(nb, cm, vars_, row_index):
     whisper = cfg.get('whisper', {})
 
     models = list((whisper.get('models') or {}).keys())
-    v = tk.StringVar(value=_v(cfg, 'whisper', 'model', default='tiny'))
+    v = tk.StringVar(value=_v(cfg, 'whisper', 'model', default=_default_val(cm, 'whisper', 'model', fallback='base')))
     vars_['whisper.model'] = v
     _row(tab, 'whisper.model', 'Model', lambda p: _combo(p, v, models), row_index)
 
     langs = ['auto', 'en', 'es', 'fr', 'de', 'it', 'pt', 'nl', 'pl',
              'ru', 'ja', 'zh', 'ko', 'hi', 'ar']
-    v = tk.StringVar(value=_v(cfg, 'whisper', 'language', default='auto'))
+    v = tk.StringVar(value=_v(cfg, 'whisper', 'language', default=_default_val(cm, 'whisper', 'language', fallback='auto')))
     vars_['whisper.language'] = v
     _row(tab, 'whisper.language', 'Language', lambda p: _combo(p, v, langs), row_index)
 
     modes = ['toggle', 'push_to_talk']
-    v = tk.StringVar(value=_v(cfg, 'hotkey', 'recording_mode', default='toggle'))
+    v = tk.StringVar(value=_v(cfg, 'hotkey', 'recording_mode', default=_default_val(cm, 'hotkey', 'recording_mode', fallback='push_to_talk')))
     vars_['hotkey.recording_mode'] = v
     _row(tab, 'hotkey.recording_mode', 'Recording mode',
          lambda p: _combo(p, v, modes), row_index)
 
     devs = ['cpu', 'cuda']
-    v = tk.StringVar(value=_v(cfg, 'whisper', 'device', default='cpu'))
+    v = tk.StringVar(value=_v(cfg, 'whisper', 'device', default=_default_val(cm, 'whisper', 'device', fallback='cpu')))
     vars_['whisper.device'] = v
     _row(tab, 'whisper.device', 'Compute device',
          lambda p: _combo(p, v, devs), row_index)
 
     ctypes = ['int8', 'float16', 'float32']
-    v = tk.StringVar(value=_v(cfg, 'whisper', 'compute_type', default='int8'))
+    v = tk.StringVar(value=_v(cfg, 'whisper', 'compute_type', default=_default_val(cm, 'whisper', 'compute_type', fallback='int8')))
     vars_['whisper.compute_type'] = v
     _row(tab, 'whisper.compute_type', 'Compute type',
          lambda p: _combo(p, v, ctypes), row_index)
 
-    v = tk.StringVar(value=str(_v(cfg, 'whisper', 'beam_size', default=5)))
+    v = tk.StringVar(value=str(_v(cfg, 'whisper', 'beam_size', default=_default_val(cm, 'whisper', 'beam_size', fallback=5))))
     vars_['whisper.beam_size'] = v
-    _row(tab, 'whisper.beam_size', 'Beam size (1–10)',
+    _row(tab, 'whisper.beam_size', 'Beam size (1-10)',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.StringVar(value=str(_v(cfg, 'whisper', 'initial_prompt', default='')))
+    v = tk.StringVar(value=str(_v(cfg, 'whisper', 'initial_prompt', default=_default_val(cm, 'whisper', 'initial_prompt', fallback=''))))
     vars_['whisper.initial_prompt'] = v
     _row(tab, 'whisper.initial_prompt', 'Initial prompt',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'whisper', 'prompt_from_selection', default=False)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'whisper', 'prompt_from_selection', default=_default_val(cm, 'whisper', 'prompt_from_selection', fallback=False))))
     vars_['whisper.prompt_from_selection'] = v
     _check(tab, 'whisper.prompt_from_selection',
            'Seed prompt from selected text at recording start', v, row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'whisper', 'vad_filter', default=True)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'whisper', 'vad_filter', default=_default_val(cm, 'whisper', 'vad_filter', fallback=True))))
     vars_['whisper.vad_filter'] = v
     _check(tab, 'whisper.vad_filter',
            'Cut silence before decoding (stops invented text on pauses)', v, row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'clipboard', 'auto_paste', default=True)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'clipboard', 'auto_paste', default=_default_val(cm, 'clipboard', 'auto_paste', fallback=True))))
     vars_['clipboard.auto_paste'] = v
     _check(tab, 'clipboard.auto_paste',
            'Auto-paste at cursor after transcription', v, row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'audio', 'continuous_mode', default=False)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'audio', 'continuous_mode', default=_default_val(cm, 'audio', 'continuous_mode', fallback=False))))
     vars_['audio.continuous_mode'] = v
     _check(tab, 'audio.continuous_mode',
            'Continuous dictation mode (auto-restarts recording)', v, row_index)
+    return tab
 
 
 def _build_audio_tab(nb, cm, vars_, row_index):
     import tkinter as tk
     tab = _frame(nb, 'Audio', row_index)
     cfg = cm.config
-    ns = (cfg.get('audio') or {}).get('noise_suppression') or {}
+    audio_cfg = cfg.get('audio')
+    ns = audio_cfg.get('noise_suppression') if isinstance(audio_cfg, dict) else {}
+    if not isinstance(ns, dict):
+        ns = {}
 
-    v = tk.BooleanVar(value=bool(ns.get('enabled', False)))
+    v = tk.BooleanVar(value=bool(ns.get('enabled', _default_val(cm, 'audio', 'noise_suppression', 'enabled', fallback=False))))
     vars_['audio.noise_suppression.enabled'] = v
     _check(tab, 'audio.noise_suppression.enabled',
            'Noise suppression  (pip install noisereduce)', v, row_index)
 
-    v = tk.StringVar(value=str(ns.get('strength', 0.75)))
+    v = tk.StringVar(value=str(ns.get('strength', _default_val(cm, 'audio', 'noise_suppression', 'strength', fallback=0.75))))
     vars_['audio.noise_suppression.strength'] = v
     _row(tab, 'audio.noise_suppression.strength',
-         'Noise strength (0.0 – 1.0)', lambda p: _entry(p, v), row_index)
+         'Noise strength (0.0 - 1.0)', lambda p: _entry(p, v), row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'audio', 'pause_media_on_record', default=False)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'audio', 'pause_media_on_record', default=_default_val(cm, 'audio', 'pause_media_on_record', fallback=False))))
     vars_['audio.pause_media_on_record'] = v
     _check(tab, 'audio.pause_media_on_record',
            'Pause media player when recording starts', v, row_index)
 
-    v = tk.StringVar(value=str(_v(cfg, 'audio', 'max_duration', default=900)))
+    v = tk.StringVar(value=str(_v(cfg, 'audio', 'max_duration', default=_default_val(cm, 'audio', 'max_duration', fallback=900))))
     vars_['audio.max_duration'] = v
     _row(tab, 'audio.max_duration', 'Max recording duration (s)',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'vad', 'vad_realtime_enabled', default=True)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'vad', 'vad_realtime_enabled', default=_default_val(cm, 'vad', 'vad_realtime_enabled', fallback=True))))
     vars_['vad.vad_realtime_enabled'] = v
     _check(tab, 'vad.vad_realtime_enabled',
            'Auto-stop on silence (realtime VAD)', v, row_index)
 
-    v = tk.StringVar(value=str(_v(cfg, 'vad', 'vad_silence_timeout_seconds', default=30.0)))
+    v = tk.StringVar(value=str(_v(cfg, 'vad', 'vad_silence_timeout_seconds', default=_default_val(cm, 'vad', 'vad_silence_timeout_seconds', fallback=30.0))))
     vars_['vad.vad_silence_timeout_seconds'] = v
     _row(tab, 'vad.vad_silence_timeout_seconds', 'Silence timeout (s)',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.BooleanVar(value=bool(_v(cfg, 'audio_feedback', 'enabled', default=True)))
+    v = tk.BooleanVar(value=bool(_v(cfg, 'audio_feedback', 'enabled', default=_default_val(cm, 'audio_feedback', 'enabled', fallback=True))))
     vars_['audio_feedback.enabled'] = v
     _check(tab, 'audio_feedback.enabled',
            'Audio feedback sounds (start / stop beeps)', v, row_index)
+    return tab
 
 
 def _build_hotkeys_tab(nb, cm, vars_, row_index):
@@ -525,19 +567,22 @@ def _build_hotkeys_tab(nb, cm, vars_, row_index):
     ]
     for path, label in pairs:
         parts = path.split('.')
-        v = tk.StringVar(value=str(_v(cfg, *parts, default='')))
+        v = tk.StringVar(value=str(_v(cfg, *parts, default=_default_val(cm, *parts, fallback=''))))
         vars_[path] = v
         _row(tab, path, label, lambda p, var=v: _entry(p, var), row_index)
 
     _footnote(tab, 'Hotkey changes take effect on next app restart. '
                    'Format: lowercase modifiers separated by + (e.g. "ctrl+win+space").')
+    return tab
 
 
 def _build_postprocess_tab(nb, cm, vars_, row_index):
     import tkinter as tk
     tab = _frame(nb, 'Post-process', row_index)
     cfg = cm.config
-    pp = cfg.get('postprocess') or {}
+    pp = cfg.get('postprocess')
+    if not isinstance(pp, dict):
+        pp = {}
 
     checks = [
         ('postprocess.strip_filler_words', 'Strip filler words  (um, uh; hedged "like"/"you know")', 'strip_filler_words'),
@@ -553,63 +598,69 @@ def _build_postprocess_tab(nb, cm, vars_, row_index):
          'Voice editing  (say "scratch that" to erase the last sentence)', 'voice_editing'),
     ]
     for path, label, cfg_key in checks:
-        v = tk.BooleanVar(value=bool(pp.get(cfg_key, False)))
+        default_flag = bool(_default_val(cm, 'postprocess', cfg_key, fallback=False))
+        v = tk.BooleanVar(value=bool(pp.get(cfg_key, default_flag)))
         vars_[path] = v
         _check(tab, path, label, v, row_index)
 
     # Smart-formatting sub-toggles live under a nested dict; surface them here too.
-    sf = pp.get('smart_formatting') or {}
+    sf = pp.get('smart_formatting')
+    if not isinstance(sf, dict):
+        sf = {}
     smart_checks = [
-        ('postprocess.smart_formatting.times', 'Smart times  ("3 p.m." → "3 PM")', 'times'),
-        ('postprocess.smart_formatting.emails', 'Smart emails  ("john at x dot com" → "john@x.com")', 'emails'),
-        ('postprocess.smart_formatting.urls', 'Smart URLs  ("example dot com" → "example.com")', 'urls'),
+        ('postprocess.smart_formatting.times', 'Smart times  ("3 p.m." -> "3 PM")', 'times'),
+        ('postprocess.smart_formatting.emails', 'Smart emails  ("john at x dot com" -> "john@x.com")', 'emails'),
+        ('postprocess.smart_formatting.urls', 'Smart URLs  ("example dot com" -> "example.com")', 'urls'),
     ]
     for path, label, cfg_key in smart_checks:
-        v = tk.BooleanVar(value=bool(sf.get(cfg_key, False)))
+        default_flag = bool(_default_val(cm, 'postprocess', 'smart_formatting', cfg_key, fallback=False))
+        v = tk.BooleanVar(value=bool(sf.get(cfg_key, default_flag)))
         vars_[path] = v
         _check(tab, path, label, v, row_index)
 
-    _footnote(tab, 'Custom phrase→symbol mappings (for other languages) live under '
+    _footnote(tab, 'Custom phrase->symbol mappings (for other languages) live under '
                    'inline_formatting_replacements in the settings file; misrecognition '
                    'fixes go under replacements (or use the history window\'s "Fix this '
                    'everywhere...").')
 
     _separator(tab)
 
-    llm = pp.get('llm') or {}
+    llm = pp.get('llm')
+    if not isinstance(llm, dict):
+        llm = {}
 
-    v = tk.BooleanVar(value=bool(llm.get('enabled', False)))
+    v = tk.BooleanVar(value=bool(llm.get('enabled', _default_val(cm, 'postprocess', 'llm', 'enabled', fallback=False))))
     vars_['postprocess.llm.enabled'] = v
     _check(tab, 'postprocess.llm.enabled',
            'AI polish  (LLM punctuation cleanup, transforms, rephrase)', v, row_index)
 
-    v = tk.StringVar(value=str(llm.get('provider', 'ollama')))
+    v = tk.StringVar(value=str(llm.get('provider', _default_val(cm, 'postprocess', 'llm', 'provider', fallback='ollama'))))
     vars_['postprocess.llm.provider'] = v
     _row(tab, 'postprocess.llm.provider', 'AI provider',
          lambda p: _combo(p, v, ['ollama', 'claude']), row_index,
          note='ollama = local, nothing leaves the machine; claude = cloud API, text is sent to Anthropic')
 
-    v = tk.StringVar(value=str(llm.get('endpoint', 'http://localhost:11434')))
+    v = tk.StringVar(value=str(llm.get('endpoint', _default_val(cm, 'postprocess', 'llm', 'endpoint', fallback='http://127.0.0.1:11434'))))
     vars_['postprocess.llm.endpoint'] = v
     _row(tab, 'postprocess.llm.endpoint', 'Ollama endpoint',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.StringVar(value=str(llm.get('model', 'llama3.2')))
+    v = tk.StringVar(value=str(llm.get('model', _default_val(cm, 'postprocess', 'llm', 'model', fallback='llama3.2'))))
     vars_['postprocess.llm.model'] = v
     _row(tab, 'postprocess.llm.model', 'Ollama model',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.StringVar(value=str(llm.get('timeout', 5)))
+    v = tk.StringVar(value=str(llm.get('timeout', _default_val(cm, 'postprocess', 'llm', 'timeout', fallback=5))))
     vars_['postprocess.llm.timeout'] = v
     _row(tab, 'postprocess.llm.timeout', 'Ollama timeout (s)',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.StringVar(value=str(llm.get('claude_model', 'claude-haiku-4-5')))
+    v = tk.StringVar(value=str(llm.get('claude_model', _default_val(cm, 'postprocess', 'llm', 'claude_model', fallback='claude-haiku-4-5'))))
     vars_['postprocess.llm.claude_model'] = v
     _row(tab, 'postprocess.llm.claude_model', 'Claude model',
          lambda p: _entry(p, v), row_index)
 
-    v = tk.StringVar(value=str(llm.get('claude_timeout', 20)))
+    v = tk.StringVar(value=str(llm.get('claude_timeout', _default_val(cm, 'postprocess', 'llm', 'claude_timeout', fallback=20))))
     vars_['postprocess.llm.claude_timeout'] = v
     _row(tab, 'postprocess.llm.claude_timeout', 'Claude timeout (s)',
          lambda p: _entry(p, v), row_index)
@@ -618,18 +669,26 @@ def _build_postprocess_tab(nb, cm, vars_, row_index):
                    '(pip install "whisper-local[claude]") and an API key. Prefer the '
                    'ANTHROPIC_API_KEY environment variable; claude_api_key in the settings '
                    'file is the fallback.')
+    return tab
 
 
 # Flatten the {dotted.path: tkinter.Var} dict back into ConfigManager updates.
 # Two-level paths (e.g. "whisper.model") become direct update_user_setting calls.
 # Three-level paths (e.g. "postprocess.llm.enabled") get batched per parent
 # so we issue a single update per nested dict, preserving sibling keys.
-def _save_all(cm, vars_):
+# Returns a list of validation error strings for invalid numeric inputs.
+def _save_all(cm, vars_) -> list:
+    import math
     pending_nested = {}
+    errors = []
 
     for path, var in vars_.items():
         raw = var.get()
         value = _coerce(var, raw, path)
+        if path in _NUMERIC_PATHS:
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+                errors.append(f"{path} = {raw!r} (expected a number)")
+                continue
         parts = path.split('.')
 
         if len(parts) == 2:
@@ -641,8 +700,11 @@ def _save_all(cm, vars_):
         elif len(parts) == 3:
             key = (parts[0], parts[1])
             if key not in pending_nested:
-                parent = cm.config.get(parts[0], {})
-                pending_nested[key] = dict(parent.get(parts[1]) or {})
+                parent = cm.config.get(parts[0])
+                if not isinstance(parent, dict):
+                    parent = {}
+                existing_sub = parent.get(parts[1])
+                pending_nested[key] = dict(existing_sub) if isinstance(existing_sub, dict) else {}
             pending_nested[key][parts[2]] = value
 
     for (section, sub_key), sub_dict in pending_nested.items():
@@ -650,6 +712,8 @@ def _save_all(cm, vars_):
             cm.update_user_setting(section, sub_key, sub_dict)
         except Exception as e:
             logger.warning(f"Could not save {section}.{sub_key}: {e}")
+
+    return errors
 
 
 # Settings whose values are genuinely numeric. ONLY these are int/float-coerced;

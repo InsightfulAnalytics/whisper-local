@@ -1,3 +1,7 @@
+# keycodes.py (macOS)
+# Virtual key code table (Carbon/HIToolbox) shared by macos/hotkeys.py and
+# macos/keyboard.py. Private helper, not part of the mirrored backend API.
+
 KEY_CODES = {
     'a': 0, 'b': 11, 'c': 8, 'd': 2, 'e': 14, 'f': 3, 'g': 5, 'h': 4,
     'i': 34, 'j': 38, 'k': 40, 'l': 37, 'm': 46, 'n': 45, 'o': 31, 'p': 35,
@@ -10,6 +14,8 @@ KEY_CODES = {
     'tab': 48,
     'delete': 51, 'backspace': 51,
     'escape': 53, 'esc': 53,
+    'left': 123, 'right': 124, 'down': 125, 'up': 126,
+    'home': 115, 'end': 119, 'pageup': 116, 'pagedown': 121, 'insert': 114,
     'f1': 122, 'f2': 120, 'f3': 99, 'f4': 118, 'f5': 96, 'f6': 97,
     'f7': 98, 'f8': 100, 'f9': 101, 'f10': 109, 'f11': 103, 'f12': 111,
     '.': 47, ',': 43, '/': 44, ';': 41, "'": 39, '[': 33, ']': 30,

@@ -10,10 +10,11 @@ import threading
 
 logger = logging.getLogger(__name__)
 
-# Singleton guard — re-invoking the tray menu item or the CLI flag should just
+# Singleton guard - re-invoking the tray menu item or the CLI flag should just
 # raise the existing window instead of stacking duplicates.
 _thread_lock = threading.Lock()
 _current_root = None
+_opening = False
 
 
 # Public entry point. Pass config_manager and transforms_manager from the running
@@ -21,15 +22,20 @@ _current_root = None
 # ConfigManager since no app instance is running, and passes block=True to run
 # the window on its own thread until closed (a daemon thread would die with it).
 def show_cheat_sheet(config_manager=None, transforms_manager=None, block=False):
-    global _current_root
+    global _current_root, _opening
     with _thread_lock:
-        try:
-            if _current_root and _current_root.winfo_exists():
-                _current_root.lift()
-                _current_root.focus_force()
-                return
-        except Exception:
-            pass
+        if _opening:
+            return
+        if _current_root is not None:
+            try:
+                if _current_root.winfo_exists():
+                    _current_root.lift()
+                    _current_root.focus_force()
+                    return
+            except Exception:
+                pass
+            _current_root = None
+        _opening = True
 
     if block:
         _run(config_manager, transforms_manager)
@@ -43,12 +49,33 @@ def show_cheat_sheet(config_manager=None, transforms_manager=None, block=False):
 
 
 def _run(config_manager, transforms_manager):
-    global _current_root
+    global _current_root, _opening
+    root = None
     try:
         import tkinter as tk
     except ImportError:
+        with _thread_lock:
+            _opening = False
         logger.warning("Tkinter not available; cheat sheet disabled")
         return
+
+    try:
+        _run_with_tk(tk, config_manager, transforms_manager)
+    except Exception as e:
+        logger.warning(f"Cheat sheet window failed: {e}")
+    finally:
+        with _thread_lock:
+            if _current_root is not None:
+                try:
+                    if not _current_root.winfo_exists():
+                        _current_root = None
+                except Exception:
+                    _current_root = None
+            _opening = False
+
+
+def _run_with_tk(tk, config_manager, transforms_manager):
+    global _current_root, _opening
 
     BG = '#0d1117'
     BG2 = '#161b22'
@@ -115,9 +142,10 @@ def _run(config_manager, transforms_manager):
         subtitle = ("Bound in Hyprland: Omarchy's dictation keys and "
                     "~/.config/whisper-local/shortcuts.lua.")
 
-    root = tk.Tk()
+    root = tk.Tk(className='WhisperLocalCheatSheet')
     with _thread_lock:
         _current_root = root
+        _opening = False
 
     root.title("Whisper Local — Hotkey Cheat Sheet")
     root.geometry("620x560")
@@ -179,11 +207,14 @@ def _run(config_manager, transforms_manager):
     def _clear_ref():
         global _current_root
         with _thread_lock:
-            _current_root = None
+            if _current_root is root:
+                _current_root = None
     root.protocol("WM_DELETE_WINDOW", lambda: (_clear_ref(), root.destroy()))
 
-    root.mainloop()
-    _clear_ref()
+    try:
+        root.mainloop()
+    finally:
+        _clear_ref()
 
 
 # =============================================================================

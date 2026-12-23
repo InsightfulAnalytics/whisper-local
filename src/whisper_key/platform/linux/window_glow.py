@@ -25,6 +25,7 @@ _lock = threading.Lock()
 _process = None
 _starts = 0
 _last_start = 0.0
+_stopped = False         # blocks stray frames from respawning after stop()
 _layer_shell = None      # library name, looked up once
 
 
@@ -51,42 +52,57 @@ def _running() -> bool:
     return _process is not None and _process.poll() is None
 
 
-def _spawn():
+def _spawn() -> bool:
     global _process, _starts, _last_start
     env = dict(os.environ)
     env['LD_PRELOAD'] = ' '.join(filter(None, (_layer_shell_library(), env.get('LD_PRELOAD'))))
     _starts += 1
     _last_start = time.monotonic()
-    _process = subprocess.Popen(_helper_command(), stdin=subprocess.PIPE, env=env)
-    # Never block a frame on a busy helper: a full pipe drops the frame instead.
-    os.set_blocking(_process.stdin.fileno(), False)
+    try:
+        _process = subprocess.Popen(_helper_command(), stdin=subprocess.PIPE, env=env)
+        # Never block a frame on a busy helper: a full pipe drops the frame instead.
+        os.set_blocking(_process.stdin.fileno(), False)
+        return True
+    except OSError as e:
+        logger.warning(f"Failed to start window glow helper: {e}")
+        _process = None
+        return False
 
 
-# Starts the helper if it isn't running, unless it has died too often.
+# Starts the helper if it isn't running, unless stopped or out of retries.
 def _ensure_running() -> bool:
+    if _stopped:
+        return False
     if _running():
         return True
+    # Enforce the session retry cap even if stop() cleared _process.
+    if _starts >= _MAX_STARTS:
+        return False
+    if _last_start > 0.0 and time.monotonic() - _last_start < _RESTART_DELAY_S:
+        return False
     if _process is not None:  # it was running and has died
-        if _starts >= _MAX_STARTS:
-            return False
-        if time.monotonic() - _last_start < _RESTART_DELAY_S:
-            return False
         logger.warning(f"Window glow helper exited ({_process.returncode}); restarting it")
-    _spawn()
-    return True
+    return _spawn()
+
+
+# Writes one command to the running helper; callers hold _lock.
+def _write_locked(state: str, level: float = 0.0):
+    if not _running():
+        return
+    try:
+        # Under PIPE_BUF bytes, so the write is all or nothing.
+        os.write(_process.stdin.fileno(), glow_shape.format_command(state, level).encode('ascii'))
+    except BlockingIOError:
+        pass  # the helper is behind; the next frame catches up
+    except OSError as e:
+        logger.debug(f"Window glow helper unreachable: {e}")
 
 
 def _send(state: str, level: float = 0.0):
     with _lock:
         if not _ensure_running():
             return
-        try:
-            # Under PIPE_BUF bytes, so the write is all or nothing.
-            os.write(_process.stdin.fileno(), glow_shape.format_command(state, level).encode('ascii'))
-        except BlockingIOError:
-            pass  # the helper is behind; the next frame catches up
-        except OSError as e:
-            logger.debug(f"Window glow helper unreachable: {e}")
+        _write_locked(state, level)
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +110,9 @@ def _send(state: str, level: float = 0.0):
 # ---------------------------------------------------------------------------
 
 def start():
+    global _stopped
     with _lock:
+        _stopped = False
         _ensure_running()
 
 
@@ -103,22 +121,29 @@ def show(state: str, level: float = 0.0):
     _send(state, level)
 
 
+# Sends hide under the same lock as _running() so clear() never respawns a dead helper.
 def clear():
     with _lock:
-        if not _running():
-            return
-    _send('hide')
+        _write_locked('hide')
 
 
-# Closing stdin tells the helper to exit.
+# Closing stdin tells the helper to exit; always reap after kill().
 def stop():
-    global _process
+    global _process, _stopped
     with _lock:
+        _stopped = True
         process, _process = _process, None
     if process is None:
         return
     try:
         process.stdin.close()
+    except OSError:
+        pass
+    try:
         process.wait(timeout=1.0)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
         process.kill()
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            logger.warning("Window glow helper did not exit after SIGKILL")

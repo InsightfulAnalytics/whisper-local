@@ -1,3 +1,7 @@
+# vocab_import.py
+# Scans a folder of text/code files for domain terms and merges selected
+# hotwords atomically into user_settings.yaml.
+
 import logging
 import re
 import sys
@@ -5,8 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Iterable
 
-from ruamel.yaml import YAML
-
+from .safe_io import locked_update_yaml
 from .utils import get_user_app_data_path
 
 logger = logging.getLogger(__name__)
@@ -112,15 +115,18 @@ def _iter_files(root: Path) -> Iterable[Path]:
 
 def _merge_hotwords(words):
     user_path = Path(get_user_app_data_path()) / 'user_settings.yaml'
-    yaml = YAML()
-    if user_path.exists():
-        with open(user_path, encoding='utf-8') as f:
-            data = yaml.load(f) or {}
-    else:
-        data = {}
-    whisper = data.setdefault('whisper', {})
-    current = list(whisper.get('hotwords') or [])
-    merged = list(dict.fromkeys(current + list(words)))
-    whisper['hotwords'] = merged
-    with open(user_path, 'w', encoding='utf-8') as f:
-        yaml.dump(data, f)
+
+    def _mutate(data):
+        if not isinstance(data, dict):
+            data = {}
+        whisper = data.get('whisper')
+        if not isinstance(whisper, dict):
+            whisper = {}
+            data['whisper'] = whisper
+        raw_hw = whisper.get('hotwords')
+        current = list(raw_hw) if isinstance(raw_hw, list) else []
+        merged = list(dict.fromkeys(current + list(words)))
+        whisper['hotwords'] = merged
+        return data
+
+    locked_update_yaml(user_path, _mutate)

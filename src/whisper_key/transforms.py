@@ -1,6 +1,11 @@
+# transforms.py
+# Loads user-defined LLM text transforms from transforms.yaml, captures the
+# active selection safely via clipboard sentinel, runs the configured LLM
+# backend, and pastes the rewritten text back while restoring the clipboard.
+
 import logging
-import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import List, Optional
 
@@ -8,9 +13,10 @@ import pyperclip
 from ruamel.yaml import YAML
 
 # `keyboard` is imported lazily inside the methods that need it. The chain
-# .platform → .platform.windows pulls in win32api, which doesn't exist on Linux.
+# .platform -> .platform.windows pulls in win32api, which doesn't exist on Linux.
 # Keeping the import lazy means transforms.py is importable on CI (Linux smoke
 # tests) and from tools that only need to read transforms.yaml metadata.
+from .safe_io import atomic_write_text, file_lock
 from .text_postprocess import _llm_polish, _provider
 from .utils import get_user_app_data_path, resolve_asset_path
 
@@ -22,7 +28,8 @@ class TransformsManager:
     def __init__(self, llm_config_provider=None, system_tray=None):
         self.logger = logging.getLogger(__name__)
         self.transforms: list = []
-        self._mtime = 0.0
+        self._file_sig = None
+        self._mtime = 0
         self._path: Optional[Path] = None
         self.llm_config_provider = llm_config_provider
         self.system_tray = system_tray
@@ -30,14 +37,25 @@ class TransformsManager:
 
     def _load(self):
         user_path = Path(get_user_app_data_path()) / USER_FILE
-        if not user_path.exists():
-            defaults = Path(resolve_asset_path(DEFAULTS_FILE))
-            if defaults.exists():
-                shutil.copy2(defaults, user_path)
+        user_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(user_path):
+            if not user_path.exists():
+                defaults = Path(resolve_asset_path(DEFAULTS_FILE))
+                if defaults.exists():
+                    atomic_write_text(user_path, defaults.read_text(encoding="utf-8"))
         if not user_path.exists():
             return
         self._path = user_path
         self._reload_from_disk()
+
+    def _read_sig(self) -> Optional[tuple[int, int]]:
+        if not self._path:
+            return None
+        try:
+            st = self._path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def _reload_from_disk(self):
         if not self._path:
@@ -45,8 +63,12 @@ class TransformsManager:
         try:
             with open(self._path, encoding="utf-8") as f:
                 data = YAML().load(f) or {}
-            self.transforms = data.get("transforms", []) or []
-            self._mtime = self._path.stat().st_mtime
+            raw = data.get("transforms", []) if isinstance(data, dict) else []
+            if not isinstance(raw, list):
+                raw = []
+            self.transforms = [t for t in raw if isinstance(t, dict)]
+            self._file_sig = self._read_sig()
+            self._mtime = self._file_sig[0] if self._file_sig else 0
             self.logger.info(f"Loaded {len(self.transforms)} transforms")
         except Exception as e:
             self.logger.error(f"Failed to load transforms: {e}")
@@ -54,11 +76,8 @@ class TransformsManager:
     def reload_if_changed(self):
         if not self._path:
             return
-        try:
-            mtime = self._path.stat().st_mtime
-        except OSError:
-            return
-        if mtime > self._mtime:
+        sig = self._read_sig()
+        if sig is not None and sig != self._file_sig:
             self.logger.info("Transforms file changed; reloading")
             self._reload_from_disk()
 
@@ -90,20 +109,40 @@ class TransformsManager:
             return False
 
         try:
-            original_clipboard = pyperclip.paste()
+            original_clipboard = pyperclip.paste() or ''
         except Exception:
             original_clipboard = ''
 
+        # Place a unique sentinel on the clipboard before Ctrl+C so selecting
+        # text that happens to match the existing clipboard is not misread as
+        # "nothing selected".
+        sentinel = f"__whisper_local_sel_{uuid.uuid4().hex}__"
+        used_sentinel = False
+        try:
+            pyperclip.copy(sentinel)
+            used_sentinel = True
+        except Exception:
+            used_sentinel = False
+
+        import sys
+        mod = 'cmd' if sys.platform == 'darwin' else 'ctrl'
         try:
             from .platform import keyboard as kb
-            kb.send_hotkey('ctrl', 'c')
+            kb.send_hotkey(mod, 'c')
             time.sleep(0.12)
-            selection = pyperclip.paste()
+            selection = pyperclip.paste() or ''
         except Exception as e:
             self.logger.error(f"Selection capture failed: {e}")
+            try:
+                pyperclip.copy(original_clipboard)
+            except Exception:
+                pass
             return False
 
-        if not selection or selection == original_clipboard:
+        has_selection = bool(selection) and (
+            selection != sentinel if used_sentinel else selection != original_clipboard
+        )
+        if not has_selection:
             self.logger.info(f"Transform '{name}': no selection")
             self._notify(f"Select text first, then apply '{transform.get('name', name)}'")
             try: pyperclip.copy(original_clipboard)
@@ -140,7 +179,7 @@ class TransformsManager:
             from .platform import keyboard as kb
             pyperclip.copy(result)
             time.sleep(0.05)
-            kb.send_hotkey('ctrl', 'v')
+            kb.send_hotkey(mod, 'v')
             time.sleep(0.2)
         finally:
             try: pyperclip.copy(original_clipboard)

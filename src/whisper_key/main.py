@@ -59,14 +59,15 @@ def setup_logging(config_manager: ConfigManager):
         file_handler = RotatingFileHandler(
             log_file_path, maxBytes=5_000_000, backupCount=3, encoding='utf-8'
         )
-        file_handler.setLevel(getattr(logging, log_config['level']))
+        file_level = str(log_config.get('level', 'INFO')).upper()
+        file_handler.setLevel(getattr(logging, file_level, logging.INFO))
         file_handler.setFormatter(formatter)
         root_logger.addHandler(file_handler)
     
     if log_config['console']['enabled']:
         console_handler = logging.StreamHandler()
-        console_level = log_config['console'].get('level', 'WARNING')
-        console_handler.setLevel(getattr(logging, console_level))
+        console_level = str(log_config['console'].get('level', 'WARNING')).upper()
+        console_handler.setLevel(getattr(logging, console_level, logging.WARNING))
         console_handler.setFormatter(formatter)
         root_logger.addHandler(console_handler)
 
@@ -185,8 +186,11 @@ def setup_whisper_engine(whisper_config, vad_manager, model_registry, log_transc
 
 def _build_remote_engine(remote_config, whisper_config, local_engine, vad_manager, log_transcriptions):
     from .whisper_engine_remote import WhisperEngineRemote
+    url = (remote_config.get('url') or '').strip()
+    if not url:
+        raise ValueError("whisper.remote.url is not configured")
     return WhisperEngineRemote(
-        url=remote_config['url'],
+        url=url,
         api_key=remote_config.get('api_key', ''),
         require_private_network=remote_config.get('require_private_network', True),
         connect_timeout=remote_config.get('connect_timeout', 2),

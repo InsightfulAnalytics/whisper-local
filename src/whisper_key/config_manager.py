@@ -1,3 +1,7 @@
+# config_manager.py
+# Loads, merges, validates, hot-reloads, and atomically persists Whisper Local
+# settings (user_settings.yaml layered over config.defaults.yaml).
+
 import os
 import copy
 import logging
@@ -6,6 +10,7 @@ from io import StringIO
 
 from ruamel.yaml import YAML
 
+from .safe_io import atomic_write_text, file_lock
 from .utils import resolve_asset_path, beautify_hotkey, get_user_app_data_path, get_version
 from .platform import IS_LINUX, IS_MACOS
 
@@ -108,13 +113,9 @@ class ConfigManager:
         
         self.config = self._load_config()
 
-        # Baseline mtime for postprocess hot-reload (see get_postprocess_config).
-        self._postprocess_mtime = None
-        if self.use_user_settings:
-            try:
-                self._postprocess_mtime = os.path.getmtime(self.user_settings_path)
-            except OSError:
-                pass
+        # Baseline file signature for postprocess hot-reload (see get_postprocess_config).
+        self._postprocess_sig = self._read_user_settings_sig() if self.use_user_settings else None
+        self._postprocess_mtime = self._postprocess_sig[0] if self._postprocess_sig else None
 
         if not quiet:
             self._print_config_status()
@@ -130,16 +131,23 @@ class ConfigManager:
             return config_path
     
     
+    def _read_user_settings_sig(self) -> Optional[tuple[int, int]]:
+        try:
+            st = os.stat(self.user_settings_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _ensure_user_settings_exist(self):
         user_settings_dir = os.path.dirname(self.user_settings_path)
 
         if not os.path.exists(user_settings_dir):
             os.makedirs(user_settings_dir, exist_ok=True)
 
-        if not os.path.exists(self.user_settings_path):
-            with open(self.user_settings_path, 'w', encoding='utf-8') as f:
-                f.write(_build_settings_header())
-            self.logger.info(f"Created user settings at {self.user_settings_path}")
+        with file_lock(self.user_settings_path):
+            if not os.path.exists(self.user_settings_path):
+                atomic_write_text(self.user_settings_path, _build_settings_header())
+                self.logger.info(f"Created user settings at {self.user_settings_path}")
     
     def _remove_unused_keys_from_user_config(self, user_config: Dict[str, Any], default_config: Dict[str, Any]):
 
@@ -223,6 +231,7 @@ class ConfigManager:
                 self.logger.error(f"Error loading default config file: {e}")
             raise
 
+    # Writes a full YAML overrides dict atomically under the sibling lock.
     def _write_user_config(self, user_config):
         yaml = YAML()
         yaml.preserve_quotes = True
@@ -231,9 +240,9 @@ class ConfigManager:
         body = StringIO()
         yaml.dump(_to_plain(user_config), body)
 
-        with open(self.user_settings_path, 'w', encoding='utf-8') as f:
-            f.write(_build_settings_header())
-            f.write(body.getvalue())
+        content = _build_settings_header() + body.getvalue()
+        with file_lock(self.user_settings_path):
+            atomic_write_text(self.user_settings_path, content)
 
     def _print_config_status(self):
         print("📁 Loading configuration...")
@@ -341,31 +350,37 @@ class ConfigManager:
         # Hot-reload the postprocess section if user_settings.yaml changed on disk,
         # so Settings-GUI/manual edits to formatting (filler words, inline
         # replacements, absorb, Ollama) apply on the NEXT dictation without an app
-        # restart. Scoped to postprocess only — the one section read fresh per
+        # restart. Scoped to postprocess only - the one section read fresh per
         # delivery with no separately-cached consumer.
         self._reload_postprocess_if_changed()
-        return self.config.get('postprocess', {}).copy()
+        return copy.deepcopy(self.config.get('postprocess', {}))
 
     def _reload_postprocess_if_changed(self):
         if not self.use_user_settings:
             return
-        try:
-            mtime = os.path.getmtime(self.user_settings_path)
-        except OSError:
+        sig = self._read_user_settings_sig()
+        if sig is None or sig == getattr(self, '_postprocess_sig', None):
             return
-        if mtime == getattr(self, '_postprocess_mtime', None):
-            return
-        self._postprocess_mtime = mtime
         try:
             default_config = self._load_default_config()
             yaml = YAML()
             with open(self.config_path, 'r', encoding='utf-8') as f:
-                user_config = yaml.load(f) or {}
+                user_config = yaml.load(f)
+            if user_config is None:
+                user_config = {}
+            if not isinstance(user_config, dict):
+                self.logger.warning("Ignoring non-mapping user_settings.yaml during postprocess reload")
+                return
+            _migrate_ollama_key(user_config, self.logger)
+            self._remove_unused_keys_from_user_config(user_config, default_config)
             merged = deep_merge_config(default_config, user_config)
             resolved = _resolve_platform_values(merged)
-            new_pp = resolved.get('postprocess')
+            validated = validate_config(resolved, default_config, self.logger)
+            new_pp = validated.get('postprocess')
             if new_pp is not None:
-                self.config['postprocess'] = new_pp
+                self.config['postprocess'] = copy.deepcopy(new_pp)
+                self._postprocess_sig = sig
+                self._postprocess_mtime = sig[0]
                 self.logger.debug("Reloaded postprocess config from disk")
         except Exception as e:
             self.logger.debug(f"postprocess hot-reload failed: {e}")
@@ -380,10 +395,108 @@ class ConfigManager:
     def get_setting(self, section: str, key: str) -> Any:
         return self.config[section][key]
     
-    def _save_user_overrides(self):
+    # Recursively patches only the modified leaf keys into the round-trip YAML
+    # document so existing comments and keys edited by other processes survive.
+    def _patch_mapping(self, target_map, new_value, default_value):
+        if isinstance(new_value, dict) and isinstance(default_value, dict):
+            for k, v in new_value.items():
+                if k in default_value:
+                    d_val = default_value[k]
+                    if isinstance(v, dict) and isinstance(d_val, dict):
+                        existing = target_map.get(k)
+                        if not isinstance(existing, dict):
+                            existing = {}
+                        self._patch_mapping(existing, v, d_val)
+                        if existing:
+                            target_map[k] = existing
+                        else:
+                            target_map.pop(k, None)
+                    elif v != d_val:
+                        target_map[k] = _to_plain(v)
+                    else:
+                        target_map.pop(k, None)
+                else:
+                    target_map[k] = _to_plain(v)
+        return target_map
+
+    # Re-reads user_settings.yaml under lock and patches only the modified keys
+    # (preserving YAML comments and unrelated keys like hotwords or corrections
+    # added concurrently by another process).
+    def _save_user_overrides(self, modified_paths=None):
         try:
-            overrides = _compute_overrides(self.config, self._defaults_baseline)
-            self._write_user_config(overrides)
+            yaml = YAML()
+            yaml.preserve_quotes = True
+            yaml.indent(mapping=2, sequence=4, offset=2)
+
+            with file_lock(self.user_settings_path):
+                existed = os.path.exists(self.user_settings_path)
+                if existed:
+                    with open(self.user_settings_path, 'r', encoding='utf-8') as f:
+                        doc = yaml.load(f)
+                    if doc is None:
+                        doc = {}
+                else:
+                    doc = {}
+
+                if not isinstance(doc, dict):
+                    raise ValueError(f"{self.user_settings_path} does not contain a YAML mapping")
+
+                if modified_paths:
+                    pairs = modified_paths
+                else:
+                    pairs = [
+                        (section, key)
+                        for section, values in self.config.items()
+                        if isinstance(values, dict)
+                        for key in values.keys()
+                    ]
+
+                for section, key in pairs:
+                    if section not in self.config or not isinstance(self.config[section], dict):
+                        continue
+                    if key not in self.config[section]:
+                        continue
+                    new_val = self.config[section][key]
+                    default_sec = self._defaults_baseline.get(section, {})
+                    default_val = default_sec.get(key) if isinstance(default_sec, dict) else None
+
+                    if isinstance(new_val, dict) and isinstance(default_val, dict):
+                        sec_map = doc.get(section)
+                        if not isinstance(sec_map, dict):
+                            sec_map = {}
+                        sub_map = sec_map.get(key)
+                        if not isinstance(sub_map, dict):
+                            sub_map = {}
+                        self._patch_mapping(sub_map, new_val, default_val)
+                        if sub_map:
+                            sec_map[key] = sub_map
+                            doc[section] = sec_map
+                        else:
+                            sec_map.pop(key, None)
+                            if not sec_map:
+                                doc.pop(section, None)
+                    elif new_val != default_val:
+                        sec_map = doc.get(section)
+                        if not isinstance(sec_map, dict):
+                            sec_map = {}
+                        sec_map[key] = _to_plain(new_val)
+                        doc[section] = sec_map
+                    else:
+                        sec_map = doc.get(section)
+                        if isinstance(sec_map, dict):
+                            sec_map.pop(key, None)
+                            if not sec_map:
+                                doc.pop(section, None)
+
+                body = StringIO()
+                yaml.dump(doc, body)
+                rendered = body.getvalue()
+                if not existed:
+                    rendered = _build_settings_header() + rendered
+                atomic_write_text(self.user_settings_path, rendered)
+
+            self._postprocess_sig = self._read_user_settings_sig()
+            self._postprocess_mtime = self._postprocess_sig[0] if self._postprocess_sig else None
             self.logger.info(f"User overrides saved to {self.user_settings_path}")
         except Exception as e:
             self.logger.error(f"Error saving user overrides to {self.user_settings_path}: {e}")
@@ -400,7 +513,7 @@ class ConfigManager:
 
                 if old_value != value:
                     self.config[section][key] = value
-                    self._save_user_overrides()
+                    self._save_user_overrides(modified_paths=[(section, key)])
 
                     self.logger.debug(f"Updated setting {section}.{key}: {old_value} -> {value}")
             else:

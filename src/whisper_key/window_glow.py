@@ -41,6 +41,7 @@ class WindowGlow:
         self._mode = 'hidden'
         self._flash_state = None
         self._flash_until = 0.0
+        self._flash_token = 0
         self._smoothed = 0.0
         self._painted = False
         self._lock = threading.Lock()
@@ -86,8 +87,10 @@ class WindowGlow:
     def shutdown(self):
         self._running = False
         self._wake.set()
-        if self._thread:
-            self._thread.join(timeout=1.0)
+        thread = self._thread
+        if thread:
+            thread.join(timeout=1.0)
+        self._thread = None
         self._clear()
         try:
             self._backend.stop()
@@ -97,6 +100,7 @@ class WindowGlow:
     def _set_mode(self, mode: str):
         with self._lock:
             self._mode = mode
+            self._flash_token += 1
             if mode == 'recording':
                 self._smoothed = 0.0
         self._wake.set()
@@ -104,6 +108,7 @@ class WindowGlow:
     def _flash(self, state: str, seconds: float):
         with self._lock:
             self._mode = 'flash'
+            self._flash_token += 1
             self._flash_state = state
             self._flash_until = time.monotonic() + seconds
         self._wake.set()
@@ -111,7 +116,9 @@ class WindowGlow:
     # Sends one frame per tick while a mode is showing; sleeps while hidden.
     def _run(self):
         while self._running:
-            if self._mode == 'hidden':
+            with self._lock:
+                mode = self._mode
+            if mode == 'hidden':
                 self._clear()
                 self._wake.wait()
                 self._wake.clear()
@@ -119,7 +126,8 @@ class WindowGlow:
 
             frame = self._next_frame(time.monotonic())
             if frame is None:
-                self._set_mode('hidden')
+                # _next_frame already cleared mode atomically under _lock when a
+                # flash expired, so we never overwrite a newer mode set concurrently.
                 continue
             try:
                 self._backend.show(*frame)
@@ -129,14 +137,21 @@ class WindowGlow:
             time.sleep(1.0 / self.FPS)
 
     # Returns (state, level) for this frame, or None once a flash has ended.
+    # Transitions flash -> hidden atomically under _lock so a concurrent
+    # show_recording()/flash() is never clobbered.
     def _next_frame(self, now: float):
         with self._lock:
             mode = self._mode
             flash_state = self._flash_state
             flash_until = self._flash_until
+            flash_token = self._flash_token
 
-        if mode == 'flash':
-            return None if now >= flash_until else (flash_state, 0.0)
+            if mode == 'flash':
+                if now >= flash_until:
+                    if self._flash_token == flash_token and now >= self._flash_until:
+                        self._mode = 'hidden'
+                    return None
+                return (flash_state, 0.0)
 
         if mode == 'recording':
             try:
@@ -144,8 +159,11 @@ class WindowGlow:
             except Exception:
                 level = 0.0
             target = min(1.0, max(0.0, level * self.LEVEL_AMP))
-            self._smoothed = max(target, self._smoothed * self.DECAY)
-            return ('recording', self._smoothed)
+            with self._lock:
+                if self._mode != 'recording':
+                    return None
+                self._smoothed = max(target, self._smoothed * self.DECAY)
+                return ('recording', self._smoothed)
 
         if mode == 'processing':
             return ('processing', 0.0)

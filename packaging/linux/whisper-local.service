@@ -5,10 +5,12 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+# install.sh replaces %h/.local/share/whisper-local/venv and %h/.config when
+# XDG_DATA_HOME or XDG_CONFIG_HOME point elsewhere.
 ExecStart=%h/.local/share/whisper-local/venv/bin/whisper-local
 Restart=on-failure
 RestartSec=3
-# Console output goes to the journal; app.log in ~/.config/whisperkey has the detail.
+# Console output goes to the journal; app.log in $XDG_CONFIG_HOME/whisperkey has the detail.
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

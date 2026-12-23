@@ -12,6 +12,8 @@ from enum import Enum
 from typing import Optional, Callable
 import numpy as np
 
+from .safe_io import downmix_to_mono
+
 try:
     from ten_vad import TenVad
     HAS_TEN_VAD = True
@@ -24,14 +26,14 @@ VAD_HOP_DURATION_SEC = 0.016  # Fixed 256 samples at 16kHz
 VAD_CHUNK_SIZE = 256
 
 def convert_audio_for_ten_vad(audio_data: np.ndarray) -> np.ndarray:
-    # Flatten audio (TEN VAD expects 1D array)
-    if len(audio_data.shape) > 1:
-        audio_flat = audio_data.flatten()
-    else:
-        audio_flat = audio_data
+    # Check original dtype before downmixing so int16 stereo PCM is never
+    # misinterpreted as out-of-range float64.
+    was_floating = np.issubdtype(audio_data.dtype, np.floating)
+    audio_flat = downmix_to_mono(audio_data)
 
-    # Convert float32 to int16 for TEN VAD (range -32768 to 32767)
-    if audio_flat.dtype == np.float32:
+    # Scale any floating-point dtype (float32, float64, etc.) to int16 range
+    # so float64 arrays are not truncated to zeros before VAD inference.
+    if was_floating or np.issubdtype(audio_flat.dtype, np.floating):
         audio_flat = np.clip(audio_flat, -1.0, 1.0)
         audio_int16 = (audio_flat * 32767).astype(np.int16)
     else:
@@ -66,20 +68,34 @@ class VadManager:
 
         self.logger = logging.getLogger(__name__)
 
-        self.ten_vad = self._check_and_init_ten_vad()
+        # Separate TenVad instances keep RNN hidden state isolated between
+        # one-shot prechecks and the realtime audio callback thread.
+        self._precheck_lock = threading.Lock()
+        self.ten_vad_precheck = None
+        self.ten_vad_realtime = None
+        self._init_ten_vad_instances()
+        # Backwards-compatible alias for callers checking vad_manager.ten_vad.
+        self.ten_vad = self.ten_vad_precheck or self.ten_vad_realtime
 
-    def _check_and_init_ten_vad(self):
-        if (self.vad_precheck_enabled or self.vad_realtime_enabled) and HAS_TEN_VAD:
-            ten_vad = TenVad()
-            self.logger.info("TEN VAD initialized for speech detection")
-            return ten_vad
-        elif (self.vad_precheck_enabled or self.vad_realtime_enabled) and not HAS_TEN_VAD:
+    def _init_ten_vad_instances(self):
+        if not (self.vad_precheck_enabled or self.vad_realtime_enabled):
+            return
+        if not HAS_TEN_VAD:
             self.logger.warning("VAD enabled but ten-vad not available. VAD will be disabled.")
-            return None
-        else:
-            return None
+            return
+        if self.vad_precheck_enabled:
+            self.ten_vad_precheck = TenVad()
+            self.logger.info("TEN VAD precheck instance initialized")
+        if self.vad_realtime_enabled:
+            # Each ContinuousVoiceDetector creates its own TenVad() instance so
+            # RNN state is never shared; keep only a lightweight marker here.
+            self.ten_vad_realtime = True
+            self.logger.info("TEN VAD realtime monitoring enabled")
 
     def check_audio_for_speech(self, audio_data: np.ndarray) -> bool:
+        if not self.vad_precheck_enabled or self.ten_vad_precheck is None:
+            return True
+
         duration = len(audio_data) / SAMPLE_RATE
         vad_start_time = time.time()
 
@@ -88,15 +104,16 @@ class VadManager:
             chunk_size = VAD_CHUNK_SIZE
 
             probabilities = []
-            for i in range(0, len(audio_int16), chunk_size):
-                chunk = audio_int16[i:i + chunk_size]
+            with self._precheck_lock:
+                for i in range(0, len(audio_int16), chunk_size):
+                    chunk = audio_int16[i:i + chunk_size]
 
-                # Make sure chunk meets TEN VAD 256-sample requirement
-                if len(chunk) < chunk_size:
-                    chunk = np.pad(chunk, (0, chunk_size - len(chunk)), mode='constant', constant_values=0)
+                    # Make sure chunk meets TEN VAD 256-sample requirement
+                    if len(chunk) < chunk_size:
+                        chunk = np.pad(chunk, (0, chunk_size - len(chunk)), mode='constant', constant_values=0)
 
-                out_probability, _ = self.ten_vad.process(chunk)
-                probabilities.append(out_probability)
+                    out_probability, _ = self.ten_vad_precheck.process(chunk)
+                    probabilities.append(out_probability)
 
             # Capture processing time for performance monitoring
             vad_time = (time.time() - vad_start_time) * 1000
@@ -122,11 +139,14 @@ class VadManager:
             return True
 
     def create_continuous_detector(self, event_callback: Optional[Callable[[VadEvent], None]] = None) -> Optional["ContinuousVoiceDetector"]:
-        if not self.vad_realtime_enabled or not self.ten_vad:
+        if not self.vad_realtime_enabled or not self.ten_vad_realtime:
             return None
 
+        # Give each detector its own TenVad instance when available so a device
+        # swap never shares RNN state or races native calls across detectors.
+        realtime_vad = TenVad() if HAS_TEN_VAD else self.ten_vad_realtime
         return ContinuousVoiceDetector(
-            ten_vad=self.ten_vad,
+            ten_vad=realtime_vad,
             vad_onset_threshold=self.vad_onset_threshold,
             vad_offset_threshold=self.vad_offset_threshold,
             vad_silence_timeout_seconds=self.vad_silence_timeout_seconds,
@@ -135,7 +155,10 @@ class VadManager:
         )
 
     def is_available(self) -> bool:
-        return self.ten_vad is not None
+        return bool(self.vad_precheck_enabled and self.ten_vad_precheck is not None)
+
+    def is_realtime_available(self) -> bool:
+        return bool(self.vad_realtime_enabled and self.ten_vad_realtime is not None)
 
 class Hysteresis:
     def __init__(self, high_threshold, low_threshold, frame_duration_sec):
@@ -198,7 +221,7 @@ class ContinuousVoiceDetector:
             audio_int16 = convert_audio_for_ten_vad(audio_chunk)
             # TEN VAD requires exactly VAD_CHUNK_SIZE (256) samples. Realtime chunks
             # are normally 256, but resampling from non-48kHz mics can land a sample
-            # or two off — slice/pad to exactly 256 (mirrors check_audio_for_speech)
+            # or two off - slice/pad to exactly 256 (mirrors check_audio_for_speech)
             # so the silence-timeout doesn't silently die on those devices.
             if len(audio_int16) != VAD_CHUNK_SIZE:
                 if len(audio_int16) > VAD_CHUNK_SIZE:
@@ -206,10 +229,15 @@ class ContinuousVoiceDetector:
                 else:
                     audio_int16 = np.pad(audio_int16, (0, VAD_CHUNK_SIZE - len(audio_int16)),
                                          mode='constant', constant_values=0)
-            probability, _ = self.ten_vad.process(audio_int16)
-            speech_detected = self.hysteresis.detect_speech(probability)
-            self.probability_buffer.append(probability)
-            return self._update_state(speech_detected)
+            with self._lock:
+                probability, _ = self.ten_vad.process(audio_int16)
+                speech_detected = self.hysteresis.detect_speech(probability)
+                self.probability_buffer.append(probability)
+                event = self._update_state_locked(speech_detected)
+
+            if event != VadEvent.NO_EVENT:
+                self._dispatch_event(event)
+            return event
 
         except Exception as e:
             self.logger.error(f"Error processing VAD chunk: {e}")
@@ -217,33 +245,37 @@ class ContinuousVoiceDetector:
 
     def _update_state(self, speech_detected: bool) -> VadEvent:
         with self._lock:
-            current_state = self.state
-            event = VadEvent.NO_EVENT
+            event = self._update_state_locked(speech_detected)
+        if event != VadEvent.NO_EVENT:
+            self._dispatch_event(event)
+        return event
 
-            if current_state == VadState.SPEECH_DETECTED:
-                if speech_detected:
-                    self.silence_frame_count = 0
-                else:
-                    self.state = VadState.SILENCE_COUNTING
-                    self.silence_frame_count = 1
+    # Updates silence/speech state machine; caller must hold self._lock.
+    def _update_state_locked(self, speech_detected: bool) -> VadEvent:
+        current_state = self.state
+        event = VadEvent.NO_EVENT
 
-            elif current_state == VadState.SILENCE_COUNTING:
-                if speech_detected:
-                    self.state = VadState.SPEECH_DETECTED
-                    self.silence_frame_count = 0
-                else:
-                    self.silence_frame_count += 1
-                    if self.silence_frame_count >= self.frames_for_timeout:
-                        self.state = VadState.TIMEOUT_TRIGGERED
-                        event = VadEvent.SILENCE_TIMEOUT
+        if current_state == VadState.SPEECH_DETECTED:
+            if speech_detected:
+                self.silence_frame_count = 0
+            else:
+                self.state = VadState.SILENCE_COUNTING
+                self.silence_frame_count = 1
 
-            elif current_state == VadState.TIMEOUT_TRIGGERED:
-                pass
+        elif current_state == VadState.SILENCE_COUNTING:
+            if speech_detected:
+                self.state = VadState.SPEECH_DETECTED
+                self.silence_frame_count = 0
+            else:
+                self.silence_frame_count += 1
+                if self.silence_frame_count >= self.frames_for_timeout:
+                    self.state = VadState.TIMEOUT_TRIGGERED
+                    event = VadEvent.SILENCE_TIMEOUT
 
-            if event != VadEvent.NO_EVENT:
-                threading.Thread(target=self._dispatch_event, args=(event,), daemon=True).start()
+        elif current_state == VadState.TIMEOUT_TRIGGERED:
+            pass
 
-            return event
+        return event
 
     def reset(self):
         with self._lock:

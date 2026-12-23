@@ -22,6 +22,8 @@ from urllib.parse import quote, urlsplit
 
 import numpy as np
 
+from .safe_io import downmix_to_mono
+
 API_KEY_ENV = 'WHISPER_LOCAL_API_KEY'
 SAMPLE_RATE = 16000
 IDENTITY_PATH = '/v1/whisper-local/identity'
@@ -249,15 +251,17 @@ class WhisperEngineRemote:
         try:
             try:
                 conn.connect()
-            except OSError as e:
+            except (OSError, http.client.HTTPException) as e:
                 raise RemoteTranscriptionError(f"could not connect to {self.host}:{self.port} ({e})") from e
             conn.sock.settimeout(timeout)
-            headers = dict(headers, Host=f'{self.host}:{self.port}')
+            # Bracket IPv6 literals in the Host header per RFC 3986.
+            host_header = f'[{self.host}]:{self.port}' if ':' in self.host and not self.host.startswith('[') else f'{self.host}:{self.port}'
+            headers = dict(headers, Host=host_header)
             try:
                 conn.request(method, self.base_path + path, body=body, headers=headers)
                 response = conn.getresponse()
                 payload = response.read()
-            except OSError as e:
+            except (OSError, http.client.HTTPException) as e:
                 raise RemoteTranscriptionError(f"request to {self.host} failed ({e})") from e
             if response.status == 401:
                 raise RemoteTranscriptionError(f"server rejected the API key (check {API_KEY_ENV})")
@@ -312,7 +316,7 @@ def require_private_host(host: str, port: int) -> List[str]:
 # 16 kHz mono float32 to 16-bit PCM WAV: a quarter of the raw float size and
 # readable by the server's stdlib fallback decoder.
 def _encode_wav(audio_data: np.ndarray) -> bytes:
-    samples = np.asarray(audio_data, dtype=np.float32).flatten()
+    samples = np.asarray(downmix_to_mono(np.asarray(audio_data, dtype=np.float32)), dtype=np.float32)
     pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype('<i2')
     buffer = io.BytesIO()
     with wave.open(buffer, 'wb') as wav:

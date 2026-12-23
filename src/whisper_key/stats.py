@@ -58,6 +58,22 @@ def record_transcription(char_count: int, duration_seconds: float, app: Optional
         logger.debug(f"Stats record failed: {e}")
 
 
+def _safe_ts(entry: dict) -> str:
+    value = entry.get('ts', '')
+    return value if isinstance(value, str) else ''
+
+
+def _parse_entry(line: str) -> Optional[dict]:
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
 def maybe_show_daily_summary(notify_callback) -> Optional[str]:
     today = datetime.date.today().isoformat()
     marker = Path(get_user_app_data_path()) / DAILY_NOTIFY_MARKER
@@ -85,11 +101,10 @@ def maybe_show_daily_summary(notify_callback) -> Optional[str]:
     try:
         with open(path, encoding='utf-8') as f:
             for line in f:
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
+                entry = _parse_entry(line)
+                if entry is None:
                     continue
-                if entry.get('ts', '').startswith(yesterday):
+                if _safe_ts(entry).startswith(yesterday):
                     count += 1
                     chars += _safe_int(entry.get('chars'))
                     seconds += _safe_float(entry.get('duration_s'))
@@ -134,10 +149,9 @@ def export_transcripts(dest: str) -> int:
     entries = []
     with open(path, encoding='utf-8') as f:
         for line in f:
-            try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+            entry = _parse_entry(line)
+            if entry is not None:
+                entries.append(entry)
 
     def _seconds(entry):
         return _safe_float(entry.get('duration_s'))
@@ -182,13 +196,9 @@ def show_stats() -> int:
     try:
         with open(path, encoding='utf-8') as f:
             for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+                entry = _parse_entry(line)
+                if entry is not None:
+                    entries.append(entry)
     except OSError as e:
         print(f"Could not read {path}: {e}")
         return 1
@@ -207,17 +217,22 @@ def show_stats() -> int:
     avg_wpm = (words / minutes_speaking) if minutes_speaking > 0 else 0
 
     today = datetime.date.today()
-    week_ago = (today - datetime.timedelta(days=7)).isoformat()
-    two_weeks_ago = (today - datetime.timedelta(days=14)).isoformat()
-    last_week = [e for e in entries if e.get('ts', '') >= week_ago]
-    prior_week = [e for e in entries if two_weeks_ago <= e.get('ts', '') < week_ago]
+    # Inclusive 7-day window: today and the preceding 6 days.
+    week_start = (today - datetime.timedelta(days=6)).isoformat()
+    prior_week_start = (today - datetime.timedelta(days=13)).isoformat()
+    last_week = [e for e in entries if _safe_ts(e)[:10] >= week_start]
+    prior_week = [e for e in entries if prior_week_start <= _safe_ts(e)[:10] < week_start]
     by_app = Counter(e.get('app') or '<unknown>' for e in last_week or entries)
 
     active_days = set()
     for e in entries:
-        ts = e.get('ts', '')
-        if ts:
-            active_days.add(ts[:10])
+        day_str = _safe_ts(e)[:10]
+        if len(day_str) == 10:
+            try:
+                datetime.date.fromisoformat(day_str)
+            except ValueError:
+                continue
+            active_days.add(day_str)
     streak, longest_streak = _compute_streaks(active_days, today)
 
     print(f"\n{BOLD}Whisper Local — Insights{RESET}\n{'=' * 26}\n")
@@ -264,37 +279,44 @@ def show_stats() -> int:
 
 
 def _compute_streaks(active_days: set, today: datetime.date) -> tuple:
-    if not active_days:
+    parsed_days = []
+    for raw in active_days:
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed_days.append(datetime.date.fromisoformat(raw))
+        except ValueError:
+            continue
+    if not parsed_days:
         return 0, 0
-    sorted_days = sorted(active_days)
+    sorted_days = sorted(set(parsed_days))
+    valid_set = {d.isoformat() for d in sorted_days}
     longest = 1
     current = 1
     for i in range(1, len(sorted_days)):
-        prev = datetime.date.fromisoformat(sorted_days[i - 1])
-        curr = datetime.date.fromisoformat(sorted_days[i])
-        if (curr - prev).days == 1:
+        if (sorted_days[i] - sorted_days[i - 1]).days == 1:
             current += 1
             longest = max(longest, current)
         else:
             current = 1
 
-    if today.isoformat() in active_days:
+    if today.isoformat() in valid_set:
         cs = 1
         d = today
         while True:
             d -= datetime.timedelta(days=1)
-            if d.isoformat() in active_days:
+            if d.isoformat() in valid_set:
                 cs += 1
             else:
                 break
         return cs, longest
     yesterday = (today - datetime.timedelta(days=1)).isoformat()
-    if yesterday in active_days:
+    if yesterday in valid_set:
         cs = 1
         d = today - datetime.timedelta(days=1)
         while True:
             d -= datetime.timedelta(days=1)
-            if d.isoformat() in active_days:
+            if d.isoformat() in valid_set:
                 cs += 1
             else:
                 break

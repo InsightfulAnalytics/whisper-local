@@ -14,6 +14,8 @@ import sys
 import threading
 from pathlib import Path
 
+from .safe_io import atomic_write_text, file_lock
+
 logger = logging.getLogger(__name__)
 
 # Commands that change state run one at a time, in arrival order, on a worker
@@ -25,6 +27,7 @@ QUERIES = ('status',)
 _SOCKET_NAME = 'whisper-local.sock'
 _TEST_SOCKET_NAME = 'whisper-local-test.sock'
 _MAX_COMMAND_BYTES = 256
+_MAX_REPLY_BYTES = 64 * 1024
 
 
 def socket_path(test_instance: bool = False) -> Path:
@@ -33,7 +36,9 @@ def socket_path(test_instance: bool = False) -> Path:
     if runtime_dir:
         return Path(runtime_dir) / name
     from .utils import get_user_app_data_path
-    return Path(get_user_app_data_path()) / name
+    # Dedicated 0700 subdirectory eliminates the bind/chmod race window when
+    # XDG_RUNTIME_DIR is unset.
+    return Path(get_user_app_data_path()) / 'run' / name
 
 
 def is_supported() -> bool:
@@ -51,8 +56,17 @@ class ControlServer:
         self._listener = None
         self._actions = queue.Queue()
         self._running = False
+        self._accept_thread = None
+        self._action_thread = None
 
     def start(self):
+        # Protect fallback directories before binding so no other user can
+        # connect during the window between bind() and chmod().
+        if not os.environ.get('XDG_RUNTIME_DIR'):
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.path.parent, 0o700)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         # The single-instance lock is already held, so a socket file left here
         # belongs to a dead process and is safe to replace.
         self.path.unlink(missing_ok=True)
@@ -62,8 +76,10 @@ class ControlServer:
         listener.listen(8)
         self._listener = listener
         self._running = True
-        threading.Thread(target=self._accept_loop, daemon=True, name='control-accept').start()
-        threading.Thread(target=self._action_loop, daemon=True, name='control-actions').start()
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True, name='control-accept')
+        self._action_thread = threading.Thread(target=self._action_loop, daemon=True, name='control-actions')
+        self._accept_thread.start()
+        self._action_thread.start()
         logger.info(f"Control socket listening at {self.path}")
 
     def stop(self):
@@ -75,24 +91,39 @@ class ControlServer:
             except OSError:
                 pass
             self._listener = None
+        for thread in (self._accept_thread, self._action_thread):
+            if thread and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+        self._accept_thread = None
+        self._action_thread = None
         self.path.unlink(missing_ok=True)
 
+    # Dispatch each connection to its own short-lived thread so a slow or
+    # silent client never stalls subsequent commands on the accept loop.
     def _accept_loop(self):
         while self._running:
             try:
                 connection, _ = self._listener.accept()
             except OSError:
                 return  # listener closed by stop()
-            with connection:
-                try:
-                    self._serve(connection)
-                except Exception as e:
-                    logger.warning(f"Control socket request failed: {e}")
+            threading.Thread(
+                target=self._handle_connection,
+                args=(connection,),
+                daemon=True,
+                name='control-client',
+            ).start()
+
+    def _handle_connection(self, connection):
+        with connection:
+            try:
+                self._serve(connection)
+            except Exception as e:
+                logger.warning(f"Control socket request failed: {e}")
 
     # One command per connection: read a line, answer with one JSON line.
     def _serve(self, connection):
         connection.settimeout(1.0)
-        command = _read_line(connection).strip().lower()
+        command = _read_line(connection, max_bytes=_MAX_COMMAND_BYTES).strip().lower()
         if command in ACTIONS:
             self._actions.put(command)
             reply = {'ok': True, 'queued': command}
@@ -131,14 +162,17 @@ class ControlServer:
             state_manager.cancel_recording_hotkey_pressed()
 
 
-def _read_line(connection) -> str:
-    data = b''
-    while b'\n' not in data and len(data) < _MAX_COMMAND_BYTES:
-        chunk = connection.recv(_MAX_COMMAND_BYTES)
+# Reads until a newline or EOF up to max_bytes so replies longer than 256 bytes
+# are never truncated.
+def _read_line(connection, max_bytes: int = _MAX_REPLY_BYTES) -> str:
+    data = bytearray()
+    while b'\n' not in data and len(data) < max_bytes:
+        remaining = max_bytes - len(data)
+        chunk = connection.recv(min(4096, remaining))
         if not chunk:
             break
-        data += chunk
-    return data.split(b'\n', 1)[0].decode('utf-8', errors='replace')
+        data.extend(chunk)
+    return bytes(data).split(b'\n', 1)[0].decode('utf-8', errors='replace')
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +192,8 @@ def send_command(command: str, test_instance: bool = False, timeout: float = 2.0
         except (FileNotFoundError, ConnectionRefusedError) as e:
             raise NotRunning(f"Whisper Local is not running (no listener at {path})") from e
         connection.sendall((command.strip() + '\n').encode('utf-8'))
-        return json.loads(_read_line(connection) or '{}')
+        raw_reply = _read_line(connection, max_bytes=_MAX_REPLY_BYTES)
+        return json.loads(raw_reply or '{}')
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +216,8 @@ def _bridge_pid_path(test_instance: bool, hyprland_instance: str) -> Path:
 # True only if `pid` still runs a bridge: a PID file can outlive its process,
 # and the PID may since belong to something else.
 def _is_bridge_process(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
         arguments = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
     except OSError:
@@ -188,18 +225,20 @@ def _is_bridge_process(pid: int) -> bool:
     return b'--bridge' in arguments and any(a.endswith(b'whisper-local-ctl') for a in arguments)
 
 
-# Ends the bridge named in the PID file and records this one in its place.
+# Ends the bridge named in the PID file and records this one atomically under
+# a file lock so concurrent bridge starts cannot race and orphan one another.
 def _retire_previous_bridge(pid_path: Path) -> None:
-    try:
-        previous_pid = int(pid_path.read_text())
-    except (OSError, ValueError):
-        previous_pid = None
-    if previous_pid and previous_pid != os.getpid() and _is_bridge_process(previous_pid):
+    with file_lock(pid_path):
         try:
-            os.kill(previous_pid, signal.SIGTERM)
-        except OSError:
-            pass
-    pid_path.write_text(str(os.getpid()))
+            previous_pid = int(pid_path.read_text(encoding='utf-8').strip())
+        except (OSError, ValueError):
+            previous_pid = None
+        if previous_pid and previous_pid > 0 and previous_pid != os.getpid() and _is_bridge_process(previous_pid):
+            try:
+                os.kill(previous_pid, signal.SIGTERM)
+            except OSError:
+                pass
+        atomic_write_text(pid_path, str(os.getpid()))
 
 
 # Forwards each line of stdin as one command, for as long as stdin stays open.

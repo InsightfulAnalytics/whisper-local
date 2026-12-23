@@ -1,6 +1,7 @@
 import logging
 import os
 import signal
+import threading
 from typing import Optional, TYPE_CHECKING
 from pathlib import Path
 
@@ -39,12 +40,14 @@ class SystemTray:
         self.is_running = False
         self.current_state = "idle"
         self.available = True
+        self._level_thread = None
+        self._level_stop = threading.Event()
         
         if self._check_tray_availability():
             self._load_icons_to_cache()
     
     def _check_tray_availability(self) -> bool:
-        if not self.tray_config['enabled']:
+        if not self.tray_config.get('enabled', True):
             self.logger.warning("   ✗ System tray disabled in configuration")
             self.available = False
 
@@ -254,7 +257,11 @@ class SystemTray:
                     )
 
             available_devices = self.state_manager.get_available_audio_devices(current_host)
-            current_device = self.state_manager.get_current_audio_device_id()
+            try:
+                current_device = self.state_manager.get_current_audio_device_id()
+            except Exception as e:
+                self.logger.debug(f"No current audio device available for tray menu: {e}")
+                current_device = None
 
             def is_current_device(dev_id):
                 return lambda item: current_device == dev_id
@@ -277,6 +284,10 @@ class SystemTray:
                             checked=is_current_device(device_id)
                         )
                     )
+            else:
+                audio_device_items.append(
+                    pystray.MenuItem("No microphone detected", None, enabled=False)
+                )
 
             model_sub_menu_items = self._build_model_menu_items(current_model, is_model_loading)
 
@@ -637,18 +648,12 @@ class SystemTray:
                 pass
 
     def _start_level_monitor(self):
-        import threading
-        prev_thread = getattr(self, '_level_thread', None)
-        if prev_thread and prev_thread.is_alive():
-            prev_stop = getattr(self, '_level_stop', None)
-            if prev_stop:
-                prev_stop.set()
-            prev_thread.join(timeout=0.3)
-        self._level_stop = threading.Event()
+        self._stop_level_monitor()
+        stop_event = threading.Event()
+        self._level_stop = stop_event
 
         def loop():
-            import time
-            while not self._level_stop.is_set():
+            while not stop_event.is_set():
                 try:
                     level = self.state_manager.audio_recorder.get_current_level()
                 except Exception:
@@ -659,15 +664,20 @@ class SystemTray:
                         self.icon.title = f"Whisper Local · 🎤 {bars}"
                 except Exception:
                     pass
-                self._level_stop.wait(0.15)
+                stop_event.wait(0.15)
 
-        self._level_thread = threading.Thread(target=loop, daemon=True, name="tray-level")
-        self._level_thread.start()
+        thread = threading.Thread(target=loop, daemon=True, name="tray-level")
+        self._level_thread = thread
+        thread.start()
 
     def _stop_level_monitor(self):
-        stop = getattr(self, '_level_stop', None)
-        if stop:
-            stop.set()
+        stop_event = getattr(self, '_level_stop', None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = getattr(self, '_level_thread', None)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
+        self._level_thread = None
 
     def _level_bars(self, level: float) -> str:
         bins = ['░░░░░░', '█░░░░░', '██░░░░', '███░░░', '████░░', '█████░', '██████']
@@ -714,6 +724,7 @@ class SystemTray:
             return False
     
     def stop(self):
+        self._stop_level_monitor()
         if not self.is_running:
             return
 

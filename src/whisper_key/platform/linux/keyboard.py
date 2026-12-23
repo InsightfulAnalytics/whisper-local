@@ -5,8 +5,11 @@
 # (the Wayland virtual-keyboard protocol).
 
 import logging
+import re
 import shutil
 import subprocess
+import threading
+import time
 
 from . import hyprland
 
@@ -16,12 +19,20 @@ logger = logging.getLogger(__name__)
 # universal clipboard uses 50 ms; send_key_state can leave a key stuck or
 # repeating when both edges arrive together.
 _delay = 0.05
+# Extra margin after the Hyprland oneshot timer fires so a back-to-back call
+# (for example paste followed by Enter) never overlaps the previous modifier.
+_RELEASE_MARGIN_S = 0.02
+_dispatch_lock = threading.Lock()
+
+# Strict allowlist for XKB keysyms interpolated into double-quoted Lua strings.
+_KEYSYM_RE = re.compile(r'^[A-Za-z0-9_]+$')
 
 _MODIFIERS = {
-    'ctrl': 'CTRL', 'control': 'CTRL',
-    'shift': 'SHIFT',
-    'alt': 'ALT', 'option': 'ALT',
-    'win': 'SUPER', 'super': 'SUPER', 'cmd': 'SUPER', 'command': 'SUPER',
+    'ctrl': 'CTRL', 'control': 'CTRL', 'lctrl': 'CTRL', 'rctrl': 'CTRL',
+    'shift': 'SHIFT', 'lshift': 'SHIFT', 'rshift': 'SHIFT',
+    'alt': 'ALT', 'option': 'ALT', 'lalt': 'ALT', 'ralt': 'ALT',
+    'win': 'SUPER', 'lwin': 'SUPER', 'rwin': 'SUPER',
+    'super': 'SUPER', 'cmd': 'SUPER', 'command': 'SUPER',
 }
 
 # Key names used across the app, as XKB keysym names.
@@ -30,6 +41,12 @@ _KEYSYMS = {
     'backspace': 'BackSpace', 'delete': 'Delete', 'escape': 'Escape', 'esc': 'Escape',
     'up': 'Up', 'down': 'Down', 'left': 'Left', 'right': 'Right',
     'home': 'Home', 'end': 'End', 'pageup': 'Prior', 'pagedown': 'Next', 'insert': 'Insert',
+    '.': 'period', ',': 'comma', '/': 'slash', ';': 'semicolon', "'": 'apostrophe',
+    '[': 'bracketleft', ']': 'bracketright', '-': 'minus', '=': 'equal',
+    '`': 'grave', '\\': 'backslash',
+    'media_next': 'XF86AudioNext', 'media_prev': 'XF86AudioPrev',
+    'media_stop': 'XF86AudioStop', 'volume_up': 'XF86AudioRaiseVolume',
+    'volume_down': 'XF86AudioLowerVolume', 'volume_mute': 'XF86AudioMute',
 }
 _KEYSYMS.update({f'f{n}': f'F{n}' for n in range(1, 13)})
 
@@ -71,6 +88,8 @@ def _keysym(key: str) -> str:
 # Builds the Lua that presses then releases one chord. `mods` is a Lua
 # expression so the terminal check can choose it at dispatch time.
 def _chord_lua(mods_expression: str, keysym: str) -> str:
+    if not _KEYSYM_RE.fullmatch(keysym):
+        raise ValueError(f"Invalid keysym for Hyprland dispatch: {keysym!r}")
     delay_ms = int(_delay * 1000)
     return f"""
 local mods = {mods_expression}
@@ -81,13 +100,27 @@ end, {{ timeout = {delay_ms}, type = "oneshot" }})
 """
 
 
+# Dispatches one chord and waits for Hyprland's oneshot release timer so a
+# following key event (such as auto-Enter after paste) or clipboard restore
+# never overlaps the held modifier.
+def _dispatch_chord(lua: str):
+    with _dispatch_lock:
+        hyprland.eval_lua(lua)
+        time.sleep(_delay + _RELEASE_MARGIN_S)
+
+
 def send_key(key: str):
     if key.lower() == 'media_play_pause':
         _toggle_media()
         return
     keysym = _keysym(key)
+    try:
+        lua = _chord_lua('""', keysym)
+    except ValueError as e:
+        logger.error(str(e))
+        return
     logger.debug(f"Sending key: {keysym}")
-    hyprland.eval_lua(_chord_lua('""', keysym))
+    _dispatch_chord(lua)
 
 
 def send_hotkey(*keys: str):
@@ -99,14 +132,18 @@ def send_hotkey(*keys: str):
     keysym = regular[0]
     plain_mods = ' '.join(mods)
 
-    if mods == ['CTRL'] and keysym in _CLIPBOARD_KEYS:
-        mods_expression = f'terminal and "CTRL SHIFT" or "{plain_mods}"'
-        lua = _LUA_TERMINAL_CHECK + _chord_lua(mods_expression, keysym)
-    else:
-        lua = _chord_lua(f'"{plain_mods}"', keysym)
+    try:
+        if mods == ['CTRL'] and keysym in _CLIPBOARD_KEYS:
+            mods_expression = f'terminal and "CTRL SHIFT" or "{plain_mods}"'
+            lua = _LUA_TERMINAL_CHECK + _chord_lua(mods_expression, keysym)
+        else:
+            lua = _chord_lua(f'"{plain_mods}"', keysym)
+    except ValueError as e:
+        logger.error(str(e))
+        return
 
     logger.debug(f"Sending hotkey: {'+'.join(keys)}")
-    hyprland.eval_lua(lua)
+    _dispatch_chord(lua)
 
 
 # Types text into the focused window. wtype reads it from stdin, so any text

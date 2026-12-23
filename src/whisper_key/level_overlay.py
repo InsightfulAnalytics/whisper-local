@@ -1,5 +1,11 @@
+# level_overlay.py
+# Always-on floating Tk pill showing live audio level, streaming text preview,
+# and success/error flashes. All cross-thread calls funnel through a SimpleQueue
+# polled on Tk's mainloop thread so worker threads never call Tk APIs directly.
+
 import logging
 import platform
+import queue
 import threading
 from typing import Callable, Optional
 
@@ -19,6 +25,7 @@ class LevelOverlay:
     LEVEL_AMP = 25.0
     UPDATE_HZ = 25
     FLASH_MS = 400
+    QUEUE_POLL_MS = 20
     WINDOW_TITLE = 'Whisper Local overlay'
 
     POSITIONS = {
@@ -43,15 +50,19 @@ class LevelOverlay:
         self._text_var = None
         self._thread = None
         self._ready = threading.Event()
+        self._state_lock = threading.Lock()
+        self._cmd_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._mode = 'hidden'
         self._smoothed = 0.0
         self._streaming_text = ''
         self._displayed_chars = 0
         self._flash_color = None
-        # Tracks the pending _update_loop after() callback so a new mode switch
-        # cancels the old animation loop instead of stacking a second one (which
-        # would multiply redraw/CPU load over many record cycles).
+        self._flash_token = 0
+        # Track scheduled Tk callbacks so mode switches cancel stale timers
+        # instead of stacking overlapping animation/flash/typewriter loops.
         self._update_after_id = None
+        self._flash_after_id = None
+        self._typewriter_after_id = None
         self._available = self._check_tk()
 
     def _check_tk(self) -> bool:
@@ -89,83 +100,139 @@ class LevelOverlay:
 
     def set_streaming_text(self, text: str):
         new_text = (text or '').strip()
-        if new_text == self._streaming_text:
-            return
-        if not new_text.startswith(self._streaming_text):
-            self._displayed_chars = 0
-        self._streaming_text = new_text
-        self._call(self._tick_typewriter)
+        with self._state_lock:
+            if new_text == self._streaming_text:
+                return
+            if not new_text.startswith(self._streaming_text):
+                self._displayed_chars = 0
+            self._streaming_text = new_text
+        self._call(self._start_typewriter)
+
+    # Cancels any prior typewriter timer before kicking off a fresh tick so
+    # rapid partial transcripts never spawn overlapping loops.
+    def _start_typewriter(self):
+        self._cancel_after('_typewriter_after_id')
+        self._tick_typewriter()
 
     def _tick_typewriter(self):
+        self._typewriter_after_id = None
         if not self._text_var or self._mode not in ('recording', 'processing'):
             return
-        target = self._streaming_text
-        if self._displayed_chars >= len(target):
-            return
-        self._displayed_chars = min(len(target), self._displayed_chars + 3)
-        visible = target[:self._displayed_chars]
+        with self._state_lock:
+            target = self._streaming_text
+            if self._displayed_chars >= len(target):
+                return
+            self._displayed_chars = min(len(target), self._displayed_chars + 3)
+            visible = target[:self._displayed_chars]
+            more = self._displayed_chars < len(target)
         display = '…' + visible[-31:] if len(visible) > 32 else visible
         try:
             self._text_var.set(display)
         except Exception:
             return
-        if self._displayed_chars < len(target):
+        if more and self.root:
             try:
-                self.root.after(30, self._tick_typewriter)
+                self._typewriter_after_id = self.root.after(30, self._tick_typewriter)
             except Exception:
-                pass
+                self._typewriter_after_id = None
 
     def set_position(self, name: str):
         if name not in self.POSITIONS:
             return
-        self.position = name
+        with self._state_lock:
+            self.position = name
         self._call(self._position)
 
     def shutdown(self):
+        if not self._available:
+            return
+
+        def _destroy():
+            self._cancel_after('_update_after_id')
+            self._cancel_after('_flash_after_id')
+            self._cancel_after('_typewriter_after_id')
+            if self.root:
+                try:
+                    self.root.destroy()
+                except Exception:
+                    pass
+
+        self._cmd_queue.put(_destroy)
+
+    # Enqueues work for the Tk mainloop thread (never calls root.after across threads).
+    def _call(self, fn):
+        if not self._available:
+            return
+        self._cmd_queue.put(fn)
+
+    def _cancel_after(self, attr: str):
+        after_id = getattr(self, attr, None)
+        if after_id is not None and self.root:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            setattr(self, attr, None)
+
+    def _drain_queue(self):
         if not self.root:
             return
+        while True:
+            try:
+                fn = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as e:
+                logger.debug(f"Overlay callback failed: {e}")
         try:
-            self.root.after(0, self.root.destroy)
+            self.root.after(self.QUEUE_POLL_MS, self._drain_queue)
         except Exception:
             pass
 
-    def _call(self, fn):
-        if not self._available or not self.root:
-            return
-        try:
-            self.root.after(0, fn)
-        except Exception as e:
-            logger.debug(f"Overlay call failed: {e}")
-
     def _set_mode(self, mode: str):
-        self._mode = mode
-        if mode == 'hidden':
-            self._streaming_text = ''
-            self._displayed_chars = 0
-            self._refresh_text()
-            try: self.root.withdraw()
-            except Exception: pass
-        else:
-            try: self.root.deiconify()
-            except Exception: pass
-            self._smoothed = 0.0
-            if mode == 'recording':
+        # Always cancel any pending flash hide timer and bump the flash token so
+        # a stale flash callback can never hide a newly started recording pill.
+        self._cancel_after('_flash_after_id')
+        with self._state_lock:
+            self._flash_token += 1
+            self._mode = mode
+            if mode == 'hidden':
+                self._streaming_text = ''
                 self._displayed_chars = 0
-            # Cancel any in-flight loop before starting a fresh one.
-            if self._update_after_id is not None:
-                try: self.root.after_cancel(self._update_after_id)
-                except Exception: pass
-                self._update_after_id = None
+            elif mode == 'recording':
+                self._displayed_chars = 0
+
+        if mode == 'hidden':
+            self._cancel_after('_update_after_id')
+            self._cancel_after('_typewriter_after_id')
+            self._refresh_text()
+            if self.root:
+                try:
+                    self.root.withdraw()
+                except Exception:
+                    pass
+        else:
+            if self.root:
+                try:
+                    self.root.deiconify()
+                except Exception:
+                    pass
+            self._smoothed = 0.0
+            self._cancel_after('_update_after_id')
             self._update_loop()
             self._refresh_text()
 
     def _refresh_text(self):
         if not self._text_var:
             return
-        if self._mode == 'processing':
-            self._text_var.set('Transcribing…')
-        elif self._streaming_text:
+        with self._state_lock:
+            mode = self._mode
             text = self._streaming_text
+        if mode == 'processing':
+            self._text_var.set('Transcribing…')
+        elif text:
             if len(text) > 32:
                 text = '…' + text[-31:]
             self._text_var.set(text)
@@ -179,26 +246,45 @@ class LevelOverlay:
         def do():
             if not self.root:
                 return
-            self._mode = 'flash'
-            self._flash_color = color
+            self._cancel_after('_update_after_id')
+            self._cancel_after('_typewriter_after_id')
+            self._cancel_after('_flash_after_id')
+            with self._state_lock:
+                self._flash_token += 1
+                token = self._flash_token
+                self._mode = 'flash'
+                self._flash_color = color
             if message and self._text_var:
-                try: self._text_var.set(message)
-                except Exception: pass
-            try: self.root.deiconify()
-            except Exception: pass
+                try:
+                    self._text_var.set(message)
+                except Exception:
+                    pass
+            try:
+                self.root.deiconify()
+            except Exception:
+                pass
             self._draw(1.0, override_color=color)
             # Hold a message flash longer so it's actually readable.
             hold = 2000 if message else self.FLASH_MS
+
+            def _end_flash():
+                self._flash_after_id = None
+                with self._state_lock:
+                    if token != self._flash_token:
+                        return
+                self._set_mode('hidden')
+
             try:
-                self.root.after(hold, lambda: self._set_mode('hidden'))
+                self._flash_after_id = self.root.after(hold, _end_flash)
             except Exception:
-                pass
+                self._flash_after_id = None
+
         self._call(do)
 
     def _run(self):
         try:
             import tkinter as tk
-            self.root = tk.Tk()
+            self.root = tk.Tk(className='WhisperLocalOverlay')
             self.root.withdraw()
             # A stable title lets a compositor rule match the pill. Hyprland
             # manages it like any XWayland window and would otherwise move
@@ -227,6 +313,7 @@ class LevelOverlay:
 
             self._position()
             self._make_click_through()
+            self.root.after(self.QUEUE_POLL_MS, self._drain_queue)
             self._ready.set()
             self.root.mainloop()
         except Exception as e:
@@ -235,6 +322,8 @@ class LevelOverlay:
             self._ready.set()
 
     def _position(self):
+        if not self.root:
+            return
         try:
             self.root.update_idletasks()
             screen_w = self.root.winfo_screenwidth()
@@ -244,7 +333,8 @@ class LevelOverlay:
             top_margin = 60
             x_margin = 30
 
-            pos = self.POSITIONS[self.position]
+            with self._state_lock:
+                pos = self.POSITIONS[self.position]
             if pos.startswith('B'):
                 y = screen_h - margin
             else:
@@ -276,7 +366,10 @@ class LevelOverlay:
             logger.debug(f"Click-through setup failed: {e}")
 
     def _update_loop(self):
-        if self._mode not in ('recording', 'processing') or not self.root:
+        self._update_after_id = None
+        with self._state_lock:
+            mode = self._mode
+        if mode not in ('recording', 'processing') or not self.root:
             return
         try:
             level = float(self.level_provider())
@@ -284,7 +377,7 @@ class LevelOverlay:
             level = 0.0
 
         target = min(1.0, max(0.0, level * self.LEVEL_AMP))
-        if self._mode == 'processing':
+        if mode == 'processing':
             import time
             target = 0.3 + 0.3 * abs((time.time() * 2) % 2 - 1)
         self._smoothed = self._smoothed * 0.55 + target * 0.45

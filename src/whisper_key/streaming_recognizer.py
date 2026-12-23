@@ -1,11 +1,14 @@
 import logging
 import os
+import threading
 import wave
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import soxr
+
+from .safe_io import downmix_to_mono
 
 if TYPE_CHECKING:
     from .model_registry import ModelRegistry
@@ -22,6 +25,9 @@ class StreamingRecognizer:
         self.model_registry = model_registry
         self.recognizer = None
         self.stream = None
+        # Serializes direct access to stateful sherpa_onnx C++ objects even if
+        # two ContinuousStreamingRecognizer wrappers overlap during device swap.
+        self._lock = threading.RLock()
 
     def load_model(self) -> bool:
         try:
@@ -51,23 +57,33 @@ class StreamingRecognizer:
                 self.logger.warning(f"Missing streaming model file: {name}")
                 return False
 
-        self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-            encoder=encoder,
-            decoder=decoder,
-            joiner=joiner,
-            tokens=tokens,
-            num_threads=4,
-            sample_rate=SHERPA_SAMPLE_RATE,
-            feature_dim=80,
-            decoding_method="greedy_search",
-            provider="cpu",
-            enable_endpoint_detection=True,
-            rule1_min_trailing_silence=2.4,
-            rule2_min_trailing_silence=1.2,
-            rule3_min_utterance_length=300,
-        )
+        try:
+            recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+                encoder=encoder,
+                decoder=decoder,
+                joiner=joiner,
+                tokens=tokens,
+                num_threads=4,
+                sample_rate=SHERPA_SAMPLE_RATE,
+                feature_dim=80,
+                decoding_method="greedy_search",
+                provider="cpu",
+                enable_endpoint_detection=True,
+                rule1_min_trailing_silence=2.4,
+                rule2_min_trailing_silence=1.2,
+                rule3_min_utterance_length=300,
+            )
+            stream = recognizer.create_stream()
+        except Exception as e:
+            self.logger.error(f"Failed to load streaming ONNX model '{self.model_type}': {e}")
+            with self._lock:
+                self.recognizer = None
+                self.stream = None
+            return False
 
-        self.stream = self.recognizer.create_stream()
+        with self._lock:
+            self.recognizer = recognizer
+            self.stream = stream
         self.logger.info(f"Streaming recognizer loaded: {self.model_type}")
         return True
 
@@ -98,48 +114,58 @@ class StreamingRecognizer:
         if sample_rate != SHERPA_SAMPLE_RATE:
             audio = soxr.resample(audio, sample_rate, SHERPA_SAMPLE_RATE).astype(np.float32)
 
-        chunk_size = 1600
-        for i in range(0, len(audio), chunk_size):
-            self.stream.accept_waveform(SHERPA_SAMPLE_RATE, audio[i:i + chunk_size])
-            while self.recognizer.is_ready(self.stream):
-                self.recognizer.decode_stream(self.stream)
+        with self._lock:
+            if not self.is_loaded():
+                return False
+            chunk_size = 1600
+            for i in range(0, len(audio), chunk_size):
+                self.stream.accept_waveform(SHERPA_SAMPLE_RATE, audio[i:i + chunk_size])
+                while self.recognizer.is_ready(self.stream):
+                    self.recognizer.decode_stream(self.stream)
 
-        result = self.recognizer.get_result(self.stream).strip()
-        self.logger.info(f"Warmup complete, recognized: '{result}'")
-        self.recognizer.reset(self.stream)
+            result = self.recognizer.get_result(self.stream).strip()
+            self.logger.info(f"Warmup complete, recognized: '{result}'")
+            self.recognizer.reset(self.stream)
         return True
 
     def is_loaded(self) -> bool:
-        return self.recognizer is not None and self.stream is not None
+        with self._lock:
+            return self.recognizer is not None and self.stream is not None
 
     def process_chunk(self, audio_chunk: np.ndarray) -> None:
-        if not self.is_loaded():
-            return
+        with self._lock:
+            if not self.is_loaded():
+                return
 
-        samples = audio_chunk.flatten().astype(np.float32)
+            # Downmix stereo to mono instead of interleaving L/R samples.
+            samples = np.ascontiguousarray(downmix_to_mono(audio_chunk), dtype=np.float32)
 
-        if self.recording_rate != SHERPA_SAMPLE_RATE:
-            samples = soxr.resample(samples, self.recording_rate, SHERPA_SAMPLE_RATE).astype(np.float32)
+            if self.recording_rate != SHERPA_SAMPLE_RATE:
+                samples = soxr.resample(samples, self.recording_rate, SHERPA_SAMPLE_RATE).astype(np.float32)
 
-        self.stream.accept_waveform(SHERPA_SAMPLE_RATE, samples)
+            self.stream.accept_waveform(SHERPA_SAMPLE_RATE, samples)
 
-        while self.recognizer.is_ready(self.stream):
-            self.recognizer.decode_stream(self.stream)
+            while self.recognizer.is_ready(self.stream):
+                self.recognizer.decode_stream(self.stream)
 
     def get_partial_result(self) -> str:
-        if not self.is_loaded():
-            return ""
-        return self.recognizer.get_result(self.stream).strip()
+        with self._lock:
+            if not self.is_loaded():
+                return ""
+            return self.recognizer.get_result(self.stream).strip()
 
     def is_endpoint(self) -> bool:
-        if not self.is_loaded():
-            return False
-        return self.recognizer.is_endpoint(self.stream)
+        with self._lock:
+            if not self.is_loaded():
+                return False
+            return self.recognizer.is_endpoint(self.stream)
 
     def reset(self) -> None:
-        if not self.is_loaded():
-            return
-        self.recognizer.reset(self.stream)
+        with self._lock:
+            if not self.is_loaded():
+                return
+            self.recognizer.reset(self.stream)
 
     def set_recording_rate(self, rate: int) -> None:
-        self.recording_rate = rate
+        with self._lock:
+            self.recording_rate = rate

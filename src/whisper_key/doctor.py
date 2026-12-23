@@ -4,6 +4,7 @@
 # transforms, and recent log errors, printing a per-section report.
 # Exit 0 = clean, 1 = issues.
 
+import http.client
 import importlib
 import os
 import platform
@@ -22,79 +23,122 @@ WARN = f"{YELLOW}[!]{RESET}   "
 FAIL = f"{RED}[X]{RESET}   "
 INFO = f"{DIM}[i]{RESET}   "
 
+PLAIN_OK = "[OK]  "
+PLAIN_WARN = "[!]   "
+PLAIN_FAIL = "[X]   "
+PLAIN_INFO = "[i]   "
+
 REQUIRED_PACKAGES = [
     "faster_whisper", "ctranslate2", "numpy", "soxr", "sounddevice",
     "pyperclip", "ruamel.yaml", "pystray", "PIL", "playsound3", "ten_vad",
 ]
 
 
+# Scoped output sink so bundle_logs can capture doctor output into a StringIO
+# without hijacking global sys.stdout on a background thread.
+class _DoctorOutput:
+    def __init__(self, stream=None):
+        self.stream = stream if stream is not None else sys.stdout
+        isatty = getattr(self.stream, "isatty", None)
+        self.use_color = bool(isatty and isatty() and "NO_COLOR" not in os.environ)
+
+    def write(self, text=""):
+        self.stream.write(f"{text}\n")
+
+    def bold(self, text: str) -> str:
+        return f"{BOLD}{text}{RESET}" if self.use_color else text
+
+    def dim(self, text: str) -> str:
+        return f"{DIM}{text}{RESET}" if self.use_color else text
+
+    def status_label(self, level: str) -> str:
+        if self.use_color:
+            return {"ok": OK, "warn": WARN, "fail": FAIL, "info": INFO}[level]
+        return {"ok": PLAIN_OK, "warn": PLAIN_WARN, "fail": PLAIN_FAIL, "info": PLAIN_INFO}[level]
+
+
 class Check:
     def __init__(self, name):
         self.name = name
         self.status = None
+        self.level = "info"
         self.detail = ""
 
     def ok(self, detail=""):
+        self.level = "ok"
         self.status = OK
         self.detail = detail
         return self
 
     def warn(self, detail=""):
+        self.level = "warn"
         self.status = WARN
         self.detail = detail
         return self
 
     def fail(self, detail=""):
+        self.level = "fail"
         self.status = FAIL
         self.detail = detail
         return self
 
     def info(self, detail=""):
+        self.level = "info"
         self.status = INFO
         self.detail = detail
         return self
 
-    def print(self):
-        line = f"{self.status}{self.name}"
+    def print(self, out: _DoctorOutput = None):
+        target = out if out is not None else _DoctorOutput()
+        line = f"{target.status_label(self.level)}{self.name}"
         if self.detail:
-            line += f"  {DIM}{self.detail}{RESET}"
-        print(line)
+            line += f"  {target.dim(self.detail)}"
+        target.write(line)
 
 
-def run_doctor() -> int:
-    print(f"\n{BOLD}Whisper Local — Doctor{RESET}\n{'=' * 24}\n")
+# Runs all health checks and writes to `stream` (defaults to stdout).
+# Pass probe_live_apis=False when bundling logs to avoid billed API calls.
+def run_doctor(stream=None, probe_live_apis: bool = True) -> int:
+    out = _DoctorOutput(stream)
+    heading = out.bold("Whisper Local - Doctor")
+    out.write(f"\n{heading}\n{'=' * 24}\n")
 
     failures = 0
-    failures += _section_runtime()
-    failures += _section_packages()
-    failures += _section_config()
-    failures += _section_audio()
-    failures += _section_gpu()
-    failures += _section_model()
-    failures += _section_hotkeys()
-    failures += _section_postprocess_and_rules()
-    failures += _section_logs()
+    failures += _section_runtime(out)
+    failures += _section_packages(out)
+    failures += _section_config(out)
+    failures += _section_audio(out)
+    failures += _section_gpu(out)
+    failures += _section_model(out)
+    failures += _section_hotkeys(out)
+    failures += _section_postprocess_and_rules(out, probe_live_apis=probe_live_apis)
+    failures += _section_logs(out)
 
-    print()
+    out.write()
     if failures == 0:
-        print(f"{GREEN}{BOLD}All checks passed.{RESET}\n")
+        msg = "All checks passed."
+        out.write(f"{GREEN}{BOLD}{msg}{RESET}\n" if out.use_color else f"{msg}\n")
         return 0
-    print(f"{RED}{BOLD}{failures} issue(s) found.{RESET}  Review the [X] lines above.\n")
+    summary = f"{failures} issue(s) found."
+    if out.use_color:
+        out.write(f"{RED}{BOLD}{summary}{RESET}  Review the [X] lines above.\n")
+    else:
+        out.write(f"{summary}  Review the [X] lines above.\n")
     return 1
 
 
-def _section_runtime() -> int:
-    print(f"{BOLD}Runtime{RESET}")
+def _section_runtime(out: _DoctorOutput) -> int:
+    out.write(out.bold("Runtime"))
     failures = 0
 
     py_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     if sys.version_info >= (3, 11):
-        Check("Python version").ok(py_version).print()
+        Check("Python version").ok(py_version).print(out)
     else:
-        Check("Python version").fail(f"{py_version} (need ≥3.11)").print()
+        Check("Python version").fail(f"{py_version} (need >=3.11)").print(out)
         failures += 1
 
-    Check("Platform").info(f"{platform.system()} {platform.release()}").print()
+    Check("Platform").info(f"{platform.system()} {platform.release()}").print(out)
 
     # Too-old msvcp140.dll = silent hard crash at model load (see platform/windows/app.py)
     if sys.platform == "win32":
@@ -102,99 +146,99 @@ def _section_runtime() -> int:
             from .platform import app as platform_app
             detail, warning = platform_app.native_runtime_status()
             if warning:
-                Check("VC++ runtime").fail(warning).print()
+                Check("VC++ runtime").fail(warning).print(out)
                 failures += 1
             else:
-                Check("VC++ runtime").ok(detail).print()
+                Check("VC++ runtime").ok(detail).print(out)
         except Exception as e:
-            Check("VC++ runtime").fail(str(e)).print()
+            Check("VC++ runtime").fail(str(e)).print(out)
             failures += 1
 
     try:
         from .utils import get_version
-        Check("Whisper Local version").ok(get_version()).print()
+        Check("Whisper Local version").ok(get_version()).print(out)
     except Exception as e:
-        Check("Whisper Local version").fail(str(e)).print()
+        Check("Whisper Local version").fail(str(e)).print(out)
         failures += 1
 
-    print()
+    out.write()
     return failures
 
 
-def _section_packages() -> int:
-    print(f"{BOLD}Dependencies{RESET}")
+def _section_packages(out: _DoctorOutput) -> int:
+    out.write(out.bold("Dependencies"))
     failures = 0
 
     for pkg in REQUIRED_PACKAGES:
         try:
             importlib.import_module(pkg)
-            Check(pkg).ok().print()
+            Check(pkg).ok().print(out)
         except ImportError as e:
-            Check(pkg).fail(str(e)).print()
+            Check(pkg).fail(str(e)).print(out)
             failures += 1
 
     if sys.platform == "win32":
         for pkg in ("win32api", "global_hotkeys"):
             try:
                 importlib.import_module(pkg)
-                Check(pkg).ok().print()
+                Check(pkg).ok().print(out)
             except ImportError as e:
-                Check(pkg).fail(str(e)).print()
+                Check(pkg).fail(str(e)).print(out)
                 failures += 1
 
-    print()
+    out.write()
     return failures
 
 
-def _section_config() -> int:
-    print(f"{BOLD}Configuration{RESET}")
+def _section_config(out: _DoctorOutput) -> int:
+    out.write(out.bold("Configuration"))
     failures = 0
 
     try:
         from .utils import get_user_app_data_path
         config_dir = Path(get_user_app_data_path())
-        Check("Config directory").ok(str(config_dir)).print()
+        Check("Config directory").ok(str(config_dir)).print(out)
 
         if not os.access(config_dir, os.W_OK):
-            Check("Config directory writable").fail("not writable").print()
+            Check("Config directory writable").fail("not writable").print(out)
             failures += 1
         else:
-            Check("Config directory writable").ok().print()
+            Check("Config directory writable").ok().print(out)
     except Exception as e:
-        Check("Config directory").fail(str(e)).print()
+        Check("Config directory").fail(str(e)).print(out)
         return failures + 1
 
     user_settings = config_dir / "user_settings.yaml"
-    failures += _check_yaml_parses("user_settings.yaml", user_settings, required=False)
+    failures += _check_yaml_parses("user_settings.yaml", user_settings, required=False, out=out)
 
     commands_yaml = config_dir / "commands.yaml"
-    failures += _check_yaml_parses("commands.yaml", commands_yaml, required=False, count_key="commands")
+    failures += _check_yaml_parses("commands.yaml", commands_yaml, required=False, count_key="commands", out=out)
 
     try:
         from .config_manager import ConfigManager
         cfg = ConfigManager(quiet=True)
-        Check("Effective config loads").ok().print()
+        Check("Effective config loads").ok().print(out)
         whisper_cfg = cfg.get_whisper_config()
         Check("Selected model").info(
             f"{whisper_cfg.get('model', '?')} on {whisper_cfg.get('device', '?')} "
-            f"({whisper_cfg.get('compute_type', '?')})").print()
+            f"({whisper_cfg.get('compute_type', '?')})").print(out)
         hotkey_cfg = cfg.get_hotkey_config()
-        Check("Recording mode").info(hotkey_cfg.get('recording_mode', 'toggle')).print()
-        Check("Recording hotkey").info(hotkey_cfg.get('recording_hotkey', '?')).print()
+        Check("Recording mode").info(hotkey_cfg.get('recording_mode', 'toggle')).print(out)
+        Check("Recording hotkey").info(hotkey_cfg.get('recording_hotkey', '?')).print(out)
     except Exception as e:
-        Check("Effective config loads").fail(str(e)).print()
+        Check("Effective config loads").fail(str(e)).print(out)
         failures += 1
 
-    print()
+    out.write()
     return failures
 
 
-def _check_yaml_parses(label: str, path: Path, required: bool, count_key: str = None) -> int:
+def _check_yaml_parses(label: str, path: Path, required: bool, count_key: str = None, out: _DoctorOutput = None) -> int:
     if not path.exists():
         if required:
-            Check(label).fail(f"missing at {path}").print()
+            Check(label).fail(f"missing at {path}").print(out)
             return 1
-        Check(label).info("not present (defaults will be used)").print()
+        Check(label).info("not present (defaults will be used)").print(out)
         return 0
     try:
         from ruamel.yaml import YAML
@@ -203,15 +247,15 @@ def _check_yaml_parses(label: str, path: Path, required: bool, count_key: str = 
         detail = ""
         if count_key and isinstance(data, dict) and isinstance(data.get(count_key), list):
             detail = f"{len(data[count_key])} entries"
-        Check(label).ok(detail).print()
+        Check(label).ok(detail).print(out)
         return 0
     except Exception as e:
-        Check(label).fail(str(e)).print()
+        Check(label).fail(str(e)).print(out)
         return 1
 
 
-def _section_audio() -> int:
-    print(f"{BOLD}Audio{RESET}")
+def _section_audio(out: _DoctorOutput) -> int:
+    out.write(out.bold("Audio"))
     failures = 0
 
     try:
@@ -224,33 +268,41 @@ def _section_audio() -> int:
         # the MME copy of the mic. The app opens the configured host's default
         # instead, so probing the OS default reports the wrong device and the wrong
         # sample rate. Resolve the same way the app does.
-        os_default = sd.query_devices(kind='input')
-        os_host = sd.query_hostapis(os_default['hostapi'])['name']
+        os_default = None
+        os_host = "unknown"
+        try:
+            os_default = sd.query_devices(kind='input')
+            os_host = sd.query_hostapis(os_default['hostapi'])['name']
+        except Exception:
+            pass
 
         device_index = _resolve_host_default_input(configured_host) if configured_host else None
         if device_index is None:
+            if os_default is None:
+                raise RuntimeError("No input audio device found")
             in_use = os_default
-            Check("Default input device").ok(f"{in_use.get('name', '?')}  (OS default)").print()
-            Check("Host API").info(f"{os_host}  (auto-selected)").print()
+            Check("Default input device").ok(f"{in_use.get('name', '?')}  (OS default)").print(out)
+            Check("Host API").info(f"{os_host}  (auto-selected)").print(out)
         else:
             in_use = sd.query_devices(device_index)
             Check("Default input device").ok(
-                f"{in_use.get('name', '?')}  (device {device_index})").print()
+                f"{in_use.get('name', '?')}  (device {device_index})").print(out)
             Check("Host API (configured)").info(
-                f"{configured_host}  (OS default host: {os_host})").print()
-        Check("Sample rate").info(f"{int(in_use.get('default_samplerate', 0))} Hz").print()
+                f"{configured_host}  (OS default host: {os_host})").print(out)
+        sample_rate = in_use.get('default_samplerate') or 0
+        Check("Sample rate").info(f"{int(sample_rate)} Hz").print(out)
 
         # Windows endpoint DSP is tuned for call intelligibility, not for speech
         # recognition, and it sits upstream of anything this app can change.
         detail, affects_in_use = _windows_mic_enhancements_note(in_use.get('name', ''))
         if detail:
             check = Check("Mic enhancements")
-            (check.warn(detail) if affects_in_use else check.info(detail)).print()
+            (check.warn(detail) if affects_in_use else check.info(detail)).print(out)
     except Exception as e:
-        Check("Audio device probe").fail(str(e)).print()
+        Check("Audio device probe").fail(str(e)).print(out)
         failures += 1
 
-    print()
+    out.write()
     return failures
 
 
@@ -366,16 +418,16 @@ def _windows_mic_enhancements_note(in_use_name: str = "") -> tuple:
         return "", False
 
 
-def _section_gpu() -> int:
-    print(f"{BOLD}GPU{RESET}")
+def _section_gpu(out: _DoctorOutput) -> int:
+    out.write(out.bold("GPU"))
     failures = 0
 
     try:
         from .config_manager import ConfigManager
         whisper_cfg = ConfigManager(quiet=True).get_whisper_config()
     except Exception as e:
-        Check("GPU config").fail(str(e)).print()
-        print()
+        Check("GPU config").fail(str(e)).print(out)
+        out.write()
         return 1
 
     device = whisper_cfg.get('device', 'cpu')
@@ -385,42 +437,42 @@ def _section_gpu() -> int:
         import ctranslate2
         cuda_count = ctranslate2.get_cuda_device_count()
     except Exception as e:
-        Check("CTranslate2 CUDA probe").fail(str(e)).print()
-        print()
+        Check("CTranslate2 CUDA probe").fail(str(e)).print(out)
+        out.write()
         return 1
 
     if device != 'cuda':
-        Check("Device").info(f"{device} (CUDA devices visible: {cuda_count})").print()
+        Check("Device").info(f"{device} (CUDA devices visible: {cuda_count})").print(out)
         if cuda_count:
             Check("Unused GPU").warn(
-                f"{cuda_count} CUDA device(s) present but device is '{device}'").print()
-        print()
+                f"{cuda_count} CUDA device(s) present but device is '{device}'").print(out)
+        out.write()
         return 0
 
     if cuda_count:
-        Check("CUDA devices").ok(str(cuda_count)).print()
+        Check("CUDA devices").ok(str(cuda_count)).print(out)
     else:
         Check("CUDA devices").fail(
-            "device is 'cuda' but CTranslate2 sees none; transcription will fall back to CPU").print()
+            "device is 'cuda' but CTranslate2 sees none; transcription will fall back to CPU").print(out)
         failures += 1
 
     # A requested compute_type is resolved against what the device supports, so the
     # requested value alone does not tell you what actually runs.
     try:
         supported = sorted(ctranslate2.get_supported_compute_types(device if cuda_count else 'cpu'))
-        Check("Compute type").info(f"{compute_type}  (supported: {', '.join(supported)})").print()
+        Check("Compute type").info(f"{compute_type}  (supported: {', '.join(supported)})").print(out)
         if compute_type not in supported:
             Check("Compute type supported").warn(
-                f"'{compute_type}' is not in the supported set; it will be substituted").print()
+                f"'{compute_type}' is not in the supported set; it will be substituted").print(out)
     except Exception as e:
-        Check("Compute type probe").warn(str(e)).print()
+        Check("Compute type probe").warn(str(e)).print(out)
 
-    print()
+    out.write()
     return failures
 
 
-def _section_model() -> int:
-    print(f"{BOLD}Whisper model cache{RESET}")
+def _section_model(out: _DoctorOutput) -> int:
+    out.write(out.bold("Whisper model cache"))
     failures = 0
 
     try:
@@ -429,13 +481,13 @@ def _section_model() -> int:
         cfg = ConfigManager(quiet=True)
         whisper_cfg = cfg.get_whisper_config()
         backend = whisper_cfg.get('backend', 'faster_whisper')
-        Check("Whisper backend").info(backend).print()
+        Check("Whisper backend").info(backend).print(out)
         if backend == 'whisper_cpp':
             try:
                 import pywhispercpp  # noqa
-                Check("pywhispercpp installed").ok(getattr(pywhispercpp, '__version__', '?')).print()
+                Check("pywhispercpp installed").ok(getattr(pywhispercpp, '__version__', '?')).print(out)
             except ImportError:
-                Check("pywhispercpp installed").fail("missing — run: pip install pywhispercpp").print()
+                Check("pywhispercpp installed").fail("missing: run pip install pywhispercpp").print(out)
                 failures += 1
         streaming_cfg = cfg.get_streaming_config()
         registry = ModelRegistry(
@@ -453,41 +505,41 @@ def _section_model() -> int:
                 except TypeError:
                     continue
         if cached:
-            Check(f"Model '{model_key}' cached").ok().print()
+            Check(f"Model '{model_key}' cached").ok().print(out)
         else:
-            Check(f"Model '{model_key}' cache").info("will download on first use").print()
+            Check(f"Model '{model_key}' cache").info("will download on first use").print(out)
     except Exception as e:
-        Check("Model cache check").warn(str(e)).print()
+        Check("Model cache check").warn(str(e)).print(out)
 
-    print()
+    out.write()
     return failures
 
 
-def _section_hotkeys() -> int:
-    print(f"{BOLD}Hotkeys{RESET}")
+def _section_hotkeys(out: _DoctorOutput) -> int:
+    out.write(out.bold("Hotkeys"))
     failures = 0
 
     try:
         from .platform import hotkeys  # noqa
-        Check("Hotkey backend importable").ok().print()
+        Check("Hotkey backend importable").ok().print(out)
     except Exception as e:
-        Check("Hotkey backend importable").fail(str(e)).print()
+        Check("Hotkey backend importable").fail(str(e)).print(out)
         failures += 1
 
     if sys.platform == "win32":
         try:
             from .platform.windows import keyboard  # noqa
-            Check("Keyboard simulation backend").ok("ctypes SendInput").print()
+            Check("Keyboard simulation backend").ok("ctypes SendInput").print(out)
         except Exception as e:
-            Check("Keyboard simulation backend").fail(str(e)).print()
+            Check("Keyboard simulation backend").fail(str(e)).print(out)
             failures += 1
 
-    print()
+    out.write()
     return failures
 
 
-def _section_postprocess_and_rules() -> int:
-    print(f"{BOLD}Post-process & app rules{RESET}")
+def _section_postprocess_and_rules(out: _DoctorOutput, probe_live_apis: bool = True) -> int:
+    out.write(out.bold("Post-process & app rules"))
     failures = 0
 
     try:
@@ -496,24 +548,23 @@ def _section_postprocess_and_rules() -> int:
         post_cfg = cfg.get_postprocess_config()
         if post_cfg.get('strip_filler_words') or post_cfg.get('capitalize_first') or post_cfg.get('ensure_punctuation'):
             enabled = [k for k in ('strip_filler_words', 'capitalize_first', 'ensure_punctuation') if post_cfg.get(k)]
-            Check("Text filters").ok(", ".join(enabled)).print()
+            Check("Text filters").ok(", ".join(enabled)).print(out)
         else:
-            Check("Text filters").info("none enabled").print()
+            Check("Text filters").info("none enabled").print(out)
 
         llm_cfg = post_cfg.get('llm') or {}
         if llm_cfg.get('enabled'):
             from .text_postprocess import _provider
             if _provider(llm_cfg) == 'claude':
-                failures += _probe_claude(llm_cfg)
+                failures += _probe_claude(llm_cfg, out, probe_live=probe_live_apis)
             else:
-                failures += _probe_ollama(llm_cfg)
+                failures += _probe_ollama(llm_cfg, out)
         else:
-            Check("LLM post-edit").info("disabled").print()
+            Check("LLM post-edit").info("disabled").print(out)
     except Exception as e:
-        Check("Post-process config").warn(str(e)).print()
+        Check("Post-process config").warn(str(e)).print(out)
 
     try:
-        from pathlib import Path
         from .utils import get_user_app_data_path
         rules_path = Path(get_user_app_data_path()) / "app_rules.yaml"
         if rules_path.exists():
@@ -521,94 +572,100 @@ def _section_postprocess_and_rules() -> int:
             with open(rules_path, encoding="utf-8") as f:
                 data = YAML().load(f) or {}
             count = len((data.get('rules') or []))
-            Check("Per-app rules").ok(f"{count} rules in app_rules.yaml").print()
+            Check("Per-app rules").ok(f"{count} rules in app_rules.yaml").print(out)
         else:
-            Check("Per-app rules").info("not yet created").print()
+            Check("Per-app rules").info("not yet created").print(out)
     except Exception as e:
-        Check("Per-app rules").warn(str(e)).print()
+        Check("Per-app rules").warn(str(e)).print(out)
 
-    print()
+    out.write()
     return failures
 
 
-def _probe_ollama(cfg: dict) -> int:
+def _probe_ollama(cfg: dict, out: _DoctorOutput = None) -> int:
     import json
     import urllib.error
     import urllib.request
-    endpoint = cfg.get('endpoint', 'http://localhost:11434').rstrip('/')
-    timeout = float(cfg.get('timeout', 5))
+    endpoint = str(cfg.get('endpoint', 'http://127.0.0.1:11434')).rstrip('/')
     try:
+        timeout = float(cfg.get('timeout', 5))
         with urllib.request.urlopen(f"{endpoint}/api/tags", timeout=timeout) as resp:
             data = json.loads(resp.read())
-        names = [m.get('name', '') for m in data.get('models', [])]
+        if not isinstance(data, dict):
+            raise ValueError("unexpected response payload (expected JSON object)")
+        names = [m.get('name', '') for m in data.get('models', []) if isinstance(m, dict)]
         target = cfg.get('model', 'llama3.2')
         if any(target in n for n in names):
-            Check("Ollama post-edit").ok(f"{endpoint} reachable, model '{target}' available").print()
+            Check("Ollama post-edit").ok(f"{endpoint} reachable, model '{target}' available").print(out)
             return 0
-        Check("Ollama post-edit").warn(f"{endpoint} reachable but '{target}' not pulled").print()
+        Check("Ollama post-edit").warn(f"{endpoint} reachable but '{target}' not pulled").print(out)
         return 1
-    except (urllib.error.URLError, OSError) as e:
-        Check("Ollama post-edit").fail(f"unreachable at {endpoint} ({e})").print()
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+        Check("Ollama post-edit").fail(f"unreachable or invalid response at {endpoint} ({e})").print(out)
         return 1
 
-# Claude reachability. Costs a real (sub-cent) API call on purpose: a key that
-# parses but is revoked, or a blocked network, only shows up on a live request.
-def _probe_claude(cfg: dict) -> int:
-    import os
+
+# Claude reachability. Costs a real (sub-cent) API call on purpose when
+# probe_live is True: a revoked key or blocked network only shows up live.
+# Skipped during --bundle-logs so collecting diagnostics never spends credits.
+def _probe_claude(cfg: dict, out: _DoctorOutput = None, probe_live: bool = True) -> int:
     key_from_config = bool(cfg.get('claude_api_key'))
     api_key = str(cfg.get('claude_api_key') or os.environ.get('ANTHROPIC_API_KEY') or '').strip()
     model = cfg.get('claude_model') or 'claude-haiku-4-5'
     if not api_key:
         Check("Claude post-edit").fail(
-            "no API key (set postprocess.llm.claude_api_key or ANTHROPIC_API_KEY)").print()
+            "no API key (set postprocess.llm.claude_api_key or ANTHROPIC_API_KEY)").print(out)
         return 1
     try:
         import anthropic
     except ImportError:
         Check("Claude post-edit").fail(
-            'anthropic not installed (pip install "whisper-local[claude]")').print()
+            'anthropic not installed (pip install "whisper-local[claude]")').print(out)
         return 1
     source = "config" if key_from_config else "ANTHROPIC_API_KEY"
+    if not probe_live:
+        Check("Claude post-edit").info(
+            f"{model} configured (key from {source}); live API probe skipped").print(out)
+        return 0
     try:
         client = anthropic.Anthropic(api_key=api_key,
                                      timeout=float(cfg.get('claude_timeout', 20)),
                                      max_retries=0)
         client.messages.create(model=model, max_tokens=1,
                                messages=[{"role": "user", "content": "ping"}])
-        Check("Claude post-edit").ok(f"{model} reachable, key from {source}").print()
+        Check("Claude post-edit").ok(f"{model} reachable, key from {source}").print(out)
         return 0
     except Exception as e:
-        Check("Claude post-edit").fail(f"{model} call failed ({e})").print()
+        Check("Claude post-edit").fail(f"{model} call failed ({e})").print(out)
         return 1
 
 
-
-def _section_logs() -> int:
-    print(f"{BOLD}Recent log activity{RESET}")
+def _section_logs(out: _DoctorOutput) -> int:
+    out.write(out.bold("Recent log activity"))
     failures = 0
 
     try:
         from .utils import get_user_app_data_path
         log_path = Path(get_user_app_data_path()) / "app.log"
         if not log_path.exists():
-            Check("app.log").info("not yet created").print()
-            print()
+            Check("app.log").info("not yet created").print(out)
+            out.write()
             return 0
 
         size_kb = log_path.stat().st_size / 1024
-        Check("app.log size").info(f"{size_kb:.1f} KB").print()
+        Check("app.log size").info(f"{size_kb:.1f} KB").print(out)
 
         recent_errors = _scan_recent_errors(log_path)
         if recent_errors:
-            Check(f"Recent errors (last 200 lines): {len(recent_errors)}").warn().print()
+            Check(f"Recent errors (last 200 lines): {len(recent_errors)}").warn().print(out)
             for line in recent_errors[-3:]:
-                print(f"   {DIM}{line.strip()[:140]}{RESET}")
+                out.write(f"   {out.dim(line.strip()[:140])}")
         else:
-            Check("No recent ERROR/CRITICAL in log").ok().print()
+            Check("No recent ERROR/CRITICAL in log").ok().print(out)
     except Exception as e:
-        Check("Log scan").warn(str(e)).print()
+        Check("Log scan").warn(str(e)).print(out)
 
-    print()
+    out.write()
     return failures
 
 

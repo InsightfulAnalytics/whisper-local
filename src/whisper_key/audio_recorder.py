@@ -32,7 +32,12 @@ import numpy as np
 import sounddevice as sd
 import soxr
 
-from .voice_activity_detection import VadEvent, VAD_CHUNK_SIZE
+from .safe_io import downmix_to_mono
+from .voice_activity_detection import VadEvent, VadManager, VAD_CHUNK_SIZE
+
+# Shared lock serializing PortAudio device-list reloads (sd._terminate/_initialize)
+# against concurrent sd.query_devices/sd.query_hostapis calls from the tray or state manager.
+PORTAUDIO_LOCK = threading.RLock()
 
 
 class AudioRecorder:
@@ -86,6 +91,12 @@ class AudioRecorder:
         # other flags are collected separately so they are not reported as data loss.
         self._overflow_count = 0
         self._other_status_flags = set()
+        # Guards _overflow_count and _other_status_flags between the PortAudio
+        # callback thread and _build_audio_array() / start_recording().
+        self._status_lock = threading.Lock()
+        # True between transitioning is_recording False and finishing array build
+        # (and max-duration handoff), preventing a new recording from colliding.
+        self._is_finalizing = False
 
         self.vad_manager = vad_manager
         self.on_vad_event = on_vad_event
@@ -121,6 +132,15 @@ class AudioRecorder:
         self._start_capture()
 
     def _setup_continuous_vad_monitoring(self):
+        if not self.vad_manager:
+            return None
+        # Real VadManager tracks precheck and realtime availability separately
+        # (so realtime still works when vad_precheck_enabled is False). Use
+        # isinstance() so test mocks configuring only is_available() keep working.
+        if isinstance(self.vad_manager, VadManager):
+            if self.vad_manager.is_realtime_available():
+                return self.vad_manager.create_continuous_detector(event_callback=self._handle_vad_event)
+            return None
         if self.vad_manager.is_available():
             return self.vad_manager.create_continuous_detector(event_callback=self._handle_vad_event)
         return None
@@ -148,7 +168,8 @@ class AudioRecorder:
             self._resolve_hostapi(None)
         elif isinstance(device, int):
             try:
-                device_info = sd.query_devices(device)
+                with PORTAUDIO_LOCK:
+                    device_info = sd.query_devices(device)
                 if device_info.get('max_input_channels', 0) > 0:
                     self.device = device
                     self._resolve_hostapi(device_info)
@@ -169,11 +190,12 @@ class AudioRecorder:
 
     def _resolve_hostapi(self, device_info):
         try:
-            if device_info is None:
-                device_info = sd.query_devices(kind='input')
-            hostapi_index = device_info['hostapi']
-            self.device_hostapi = sd.query_hostapis(hostapi_index)['name']
-            self.device_native_rate = int(device_info['default_samplerate'])
+            with PORTAUDIO_LOCK:
+                if device_info is None:
+                    device_info = sd.query_devices(kind='input')
+                hostapi_index = device_info['hostapi']
+                self.device_hostapi = sd.query_hostapis(hostapi_index)['name']
+                self.device_native_rate = int(device_info['default_samplerate'])
         except Exception as e:
             self.logger.debug(f"Could not determine host API: {e}")
             self.device_hostapi = None
@@ -205,19 +227,21 @@ class AudioRecorder:
     def _resample_audio(self, audio: np.ndarray, orig_rate: int, target_rate: int) -> np.ndarray:
         if orig_rate == target_rate or len(audio) == 0:
             return audio
-        return soxr.resample(audio.flatten(), orig_rate, target_rate).astype(np.float32)
+        mono = downmix_to_mono(audio)
+        return soxr.resample(mono, orig_rate, target_rate).astype(np.float32)
 
     def _handle_vad_event(self, event: VadEvent):
         self.on_vad_event(event)
 
     def _test_audio_source(self):
         try:
-            if self.device is not None:
-                device_info = sd.query_devices(self.device)
-                self.logger.info(f"Using device: {device_info['name']}")
-            else:
-                default_input = sd.query_devices(kind='input')
-                self.logger.info(f"Default source: {default_input['name']}")
+            with PORTAUDIO_LOCK:
+                if self.device is not None:
+                    device_info = sd.query_devices(self.device)
+                    self.logger.info(f"Using device: {device_info['name']}")
+                else:
+                    default_input = sd.query_devices(kind='input')
+                    self.logger.info(f"Default source: {default_input['name']}")
         except sd.PortAudioError as e:
             # "Error querying device -1" = PortAudio has no default input at
             # all, i.e. no microphone is connected/enabled — tell the user what
@@ -268,19 +292,20 @@ class AudioRecorder:
             self._reload_devices()
 
     def _open_stream(self):
-        stream = sd.InputStream(samplerate=self._recording_rate,
-                                channels=self.channels,
-                                callback=self._audio_callback,
-                                dtype=self.STREAM_DTYPE,
-                                blocksize=self._vad_blocksize if self.continuous_vad else None,
-                                device=self.device,
-                                latency='low')
-        try:
-            stream.start()
-        except Exception:
-            stream.close()
-            raise
-        return stream
+        with PORTAUDIO_LOCK:
+            stream = sd.InputStream(samplerate=self._recording_rate,
+                                    channels=self.channels,
+                                    callback=self._audio_callback,
+                                    dtype=self.STREAM_DTYPE,
+                                    blocksize=self._vad_blocksize if self.continuous_vad else None,
+                                    device=self.device,
+                                    latency='low')
+            try:
+                stream.start()
+            except Exception:
+                stream.close()
+                raise
+            return stream
 
     # Blocks while the stream is healthy. Returns True when it should be
     # reopened, False when the app is shutting down.
@@ -334,19 +359,21 @@ class AudioRecorder:
         self._endpoint_fingerprint = self._read_endpoint_fingerprint()
         # Separate steps: if an earlier reload terminated PortAudio and then
         # failed to start it again, terminating now fails, and that must not stop
-        # this attempt from starting it.
-        try:
-            sd._terminate()
-        except Exception as e:
-            self.logger.debug(f"PortAudio was not running before the reload: {e}")
-        try:
-            sd._initialize()
-            self.device = self._find_preferred_device()
-            self._resolve_hostapi(None if self.device is None else sd.query_devices(self.device))
-        except Exception as e:
-            self.logger.warning(f"Could not reload the audio device list: {e}")
-            self.device = None
-            self._resolve_hostapi(None)
+        # this attempt from starting it. Hold PORTAUDIO_LOCK so concurrent tray
+        # queries cannot observe a terminated PortAudio library.
+        with PORTAUDIO_LOCK:
+            try:
+                sd._terminate()
+            except Exception as e:
+                self.logger.debug(f"PortAudio was not running before the reload: {e}")
+            try:
+                sd._initialize()
+                self.device = self._find_preferred_device()
+                self._resolve_hostapi(None if self.device is None else sd.query_devices(self.device))
+            except Exception as e:
+                self.logger.warning(f"Could not reload the audio device list: {e}")
+                self.device = None
+                self._resolve_hostapi(None)
         self._apply_device_rate()
 
         # Idle pre-roll is stale once the stream is replaced. A recording in
@@ -399,7 +426,8 @@ class AudioRecorder:
         if self._outage_reason is None:
             return
         try:
-            info = sd.query_devices(self.device) if self.device is not None else sd.query_devices(kind='input')
+            with PORTAUDIO_LOCK:
+                info = sd.query_devices(self.device) if self.device is not None else sd.query_devices(kind='input')
             device_name = info['name']
         except Exception:
             device_name = "the default input"
@@ -442,38 +470,47 @@ class AudioRecorder:
 
         if status:
             # Count, don't log. See _overflow_count in __init__ for why.
-            if status.input_overflow:
-                self._overflow_count += 1
-            else:
-                self._other_status_flags.add(str(status))
+            with self._status_lock:
+                if status.input_overflow:
+                    self._overflow_count += 1
+                else:
+                    self._other_status_flags.add(str(status))
 
     def start_recording(self):
-        if self.is_recording:
-            return False
+        with self._buffer_lock:
+            if self.is_recording or self._is_finalizing:
+                return False
 
-        self.logger.info("Starting audio recording...")
-        self.recording_start_time = time.time()
+            self.logger.info("Starting audio recording...")
+            self.recording_start_time = time.time()
 
-        if self.continuous_vad:
-            self.continuous_vad.reset()
-        if self.continuous_streaming:
-            self.continuous_streaming.reset()
+            if self.continuous_vad:
+                self.continuous_vad.reset()
+            if self.continuous_streaming:
+                self.continuous_streaming.reset()
 
-        self._overflow_count = 0
-        self._other_status_flags = set()
-        preroll_chunks = len(self._buffer)
-        self.is_recording = True
+            with self._status_lock:
+                self._overflow_count = 0
+                self._other_status_flags = set()
+            preroll_chunks = len(self._buffer)
+            self.is_recording = True
+
         self.logger.debug(f"Recording started with {preroll_chunks} preroll chunks (~{preroll_chunks * self._vad_blocksize / self._recording_rate:.2f}s)")
         return True
 
     def stop_recording(self) -> Optional[np.ndarray]:
-        if not self.is_recording:
-            return None
         with self._buffer_lock:
+            if not self.is_recording:
+                return None
             snapshot = list(self._buffer)
             self.is_recording = False
+            self._is_finalizing = True
             self._buffer.clear()
-        return self._build_audio_array(snapshot)
+        try:
+            return self._build_audio_array(snapshot)
+        finally:
+            with self._buffer_lock:
+                self._is_finalizing = False
 
     def _build_audio_array(self, chunks) -> Optional[np.ndarray]:
         if not chunks:
@@ -515,14 +552,17 @@ class AudioRecorder:
             f"Recorded {duration:.2f}s from {raw_duration:.2f}s captured (preroll incl.; "
             f"{raw_duration - after_splice:.2f}s spliced out of {splice_cuts} interior pause(s), "
             f"{after_splice - duration:.2f}s trailing silence trimmed)")
-        if self._overflow_count:
+        with self._status_lock:
+            overflow_count = self._overflow_count
+            other_flags = sorted(self._other_status_flags)
+        if overflow_count:
             self.logger.warning(
-                f"PortAudio reported {self._overflow_count} input overflow(s) during this recording; "
+                f"PortAudio reported {overflow_count} input overflow(s) during this recording; "
                 f"samples were dropped and the audio has gaps")
-        if self._other_status_flags:
+        if other_flags:
             self.logger.info(
                 f"PortAudio callback status during this recording: "
-                f"{', '.join(sorted(self._other_status_flags))}")
+                f"{', '.join(other_flags)}")
         return audio_array
 
     # Writes the 16 kHz mono array to %APPDATA%/whisperkey/debug-audio/ so a bad
@@ -544,7 +584,8 @@ class AudioRecorder:
             os.makedirs(out_dir, exist_ok=True)
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             path = os.path.join(out_dir, f"{stamp}-{tag}.wav")
-            pcm = (np.clip(audio.flatten(), -1.0, 1.0) * 32767).astype(np.int16)
+            mono = downmix_to_mono(audio)
+            pcm = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
             with wave.open(path, "wb") as wav:
                 wav.setnchannels(1)
                 wav.setsampwidth(2)
@@ -559,10 +600,7 @@ class AudioRecorder:
     # tells you whether this was harmless (one long pause at the end) or destructive
     # (several interior cuts through connected speech).
     def _trim_long_pauses(self, audio: np.ndarray):
-        if audio.ndim > 1:
-            mono = audio.mean(axis=1)
-        else:
-            mono = audio
+        mono = downmix_to_mono(audio)
         win = int(0.05 * self.WHISPER_SAMPLE_RATE)
         if win < 1:
             return audio, 0
@@ -619,17 +657,14 @@ class AudioRecorder:
         return (np.concatenate(pieces, axis=0) if pieces else audio), cuts
 
     def _trim_trailing_silence(self, audio: np.ndarray) -> np.ndarray:
-        if audio.ndim > 1:
-            mono = audio.mean(axis=1)
-        else:
-            mono = audio
+        mono = downmix_to_mono(audio)
         window = int(0.02 * self.WHISPER_SAMPLE_RATE)
         if window < 1 or len(mono) < window * 4:
             return audio
         trim_samples = int(self.TRAILING_SILENCE_TRIM_SECONDS * self.WHISPER_SAMPLE_RATE)
         last_voice = len(mono)
         i = len(mono) - window
-        while i > 0:
+        while i >= 0:
             block = mono[i:i + window]
             rms = float(np.sqrt(np.mean(block ** 2)))
             if rms > self.SILENCE_RMS_THRESHOLD:
@@ -644,17 +679,23 @@ class AudioRecorder:
     def get_current_level(self) -> float:
         return self._current_level
 
-    def cancel_recording(self):
-        if not self.is_recording:
-            return
+    def is_finalizing(self) -> bool:
         with self._buffer_lock:
+            return self._is_finalizing
+
+    def cancel_recording(self):
+        with self._buffer_lock:
+            if not self.is_recording:
+                return
             self.is_recording = False
             self._buffer.clear()
         self.recording_start_time = None
 
     def shutdown(self):
         self._capture_running = False
-        if self._capture_thread:
+        # Avoid self-joining when a device swap runs from the capture thread
+        # (for example via max-duration completion inside _capture_loop).
+        if self._capture_thread and self._capture_thread is not threading.current_thread():
             self._capture_thread.join(timeout=self.THREAD_JOIN_TIMEOUT)
 
     def _check_max_duration_exceeded(self) -> bool:
@@ -663,16 +704,24 @@ class AudioRecorder:
         if time.time() - self.recording_start_time < self.max_duration:
             return False
 
+        with self._buffer_lock:
+            if not self.is_recording:
+                return False
+            snapshot = list(self._buffer)
+            self.is_recording = False
+            self._is_finalizing = True
+            self._buffer.clear()
+
         self.logger.info(f"Maximum recording duration of {self.max_duration}s reached")
         print(f"⏰ Maximum recording duration of {self.max_duration}s reached - stopping recording")
 
-        with self._buffer_lock:
-            snapshot = list(self._buffer)
-            self.is_recording = False
-            self._buffer.clear()
-        audio_data = self._build_audio_array(snapshot)
-        if self.on_max_duration_reached:
-            self.on_max_duration_reached(audio_data)
+        try:
+            audio_data = self._build_audio_array(snapshot)
+            if self.on_max_duration_reached:
+                self.on_max_duration_reached(audio_data)
+        finally:
+            with self._buffer_lock:
+                self._is_finalizing = False
         return True
 
     def get_recording_status(self) -> bool:
@@ -686,13 +735,15 @@ class AudioRecorder:
     def get_device_id(self) -> Optional[int]:
         if self.device is not None:
             return self.device
-        return sd.query_devices(kind='input')['index']
+        with PORTAUDIO_LOCK:
+            return sd.query_devices(kind='input')['index']
 
     @staticmethod
     def get_available_audio_devices(host_filter: Optional[str] = None):
         try:
-            all_devices = sd.query_devices()
-            hostapis = sd.query_hostapis()
+            with PORTAUDIO_LOCK:
+                all_devices = sd.query_devices()
+                hostapis = sd.query_hostapis()
         except Exception as e:
             logging.getLogger(__name__).error(f"Failed to enumerate audio devices: {e}")
             return []

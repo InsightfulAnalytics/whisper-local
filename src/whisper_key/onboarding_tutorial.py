@@ -4,9 +4,11 @@
 # which shows the graphical welcome window.
 
 import logging
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
+from .safe_io import atomic_write_text, file_lock
 from .utils import get_user_app_data_path
 
 MARKER_FILE = "onboarding-complete.txt"
@@ -31,15 +33,31 @@ def needs_tutorial() -> bool:
 
 def mark_complete():
     try:
-        _marker_path().write_text("done\n", encoding="utf-8")
+        path = _marker_path()
+        with file_lock(path):
+            atomic_write_text(path, "done\n")
     except OSError as e:
         logger.debug(f"Could not write onboarding marker: {e}")
 
 
+def _display_commands_path() -> str:
+    commands_path = Path(get_user_app_data_path()) / "commands.yaml"
+    if os.name == 'nt':
+        appdata = os.getenv('APPDATA', '')
+        text = str(commands_path)
+        if appdata and text.startswith(appdata):
+            return "%APPDATA%" + text[len(appdata):]
+        return text
+    home = os.path.expanduser("~")
+    text = str(commands_path)
+    if text.startswith(home):
+        return "~" + text[len(home):]
+    return text
+
+
 # hotkeys: dict of the user's ACTUAL configured, display-formatted hotkeys
-# (keys: record, rephrase, command, cancel, pause). Falls back to the Windows
-# defaults only if not supplied — so the banner is correct after customization
-# and on macOS, not hardcoded.
+# (keys: record, rephrase, command, cancel, pause). Falls back to platform
+# defaults only if not supplied so the banner stays accurate after customization.
 def show_console_welcome(hotkeys: Optional[dict] = None,
                          notify: Optional[Callable[[str], None]] = None):
     hk = hotkeys or {}
@@ -48,6 +66,7 @@ def show_console_welcome(hotkeys: Optional[dict] = None,
     cmd = hk.get('command', 'Alt+Win')
     cancel = hk.get('cancel', 'Esc')
     pause = hk.get('pause', 'Ctrl+Alt+Win')
+    commands_path = _display_commands_path()
     print()
     print(f"{CYAN}{BOLD}╔══════════════════════════════════════════════════════════════╗{RESET}")
     print(f"{CYAN}{BOLD}║                  Welcome to Whisper Local!                   ║{RESET}")
@@ -68,7 +87,7 @@ def show_console_welcome(hotkeys: Optional[dict] = None,
     print(f"  {DIM}• Right-click the tray icon for Profile, Language, Recent transcripts{RESET}")
     print(f"  {DIM}• Run {RESET}{YELLOW}whisper-local --doctor{RESET}{DIM} anytime to verify your setup{RESET}")
     print(f"  {DIM}• Run {RESET}{YELLOW}whisper-local --stats{RESET}{DIM} to see your dictation history{RESET}")
-    print(f"  {DIM}• Edit {RESET}{YELLOW}%APPDATA%\\whisperkey\\commands.yaml{RESET}{DIM} for voice macros{RESET}\n")
+    print(f"  {DIM}• Edit {RESET}{YELLOW}{commands_path}{RESET}{DIM} for voice macros{RESET}\n")
 
     if notify:
         try:

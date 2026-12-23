@@ -30,8 +30,12 @@ def is_supported() -> bool:
 def _launch_command() -> list:
     exe = sys.executable
 
-    # Running as the standalone pyapp .exe: the executable IS the app launcher.
-    if os.environ.get("PYAPP") or getattr(sys, "frozen", False) or exe.lower().endswith("whisper-local.exe"):
+    # Running as the standalone pyapp .exe: PYAPP points to the outer launcher,
+    # whereas sys.executable is the inner Python interpreter with no -m arg.
+    pyapp = os.environ.get("PYAPP")
+    if pyapp and Path(pyapp).is_file():
+        return [pyapp]
+    if getattr(sys, "frozen", False) or exe.lower().endswith("whisper-local.exe"):
         return [exe]
 
     # pip / source install: relaunch the module with the windowless interpreter

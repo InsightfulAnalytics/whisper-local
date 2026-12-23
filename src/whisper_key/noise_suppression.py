@@ -9,18 +9,24 @@ import logging
 
 import numpy as np
 
+from .safe_io import downmix_to_mono
+
 logger = logging.getLogger(__name__)
 
 
 # Returns the noise-reduced array on success, the original array on any failure
-# (missing library, processing error, etc.). Never raises — noise reduction is
+# (missing library, processing error, etc.). Never raises - noise reduction is
 # strictly opt-in polish, never required for correct transcription.
 def apply_noise_reduction(audio: np.ndarray, sample_rate: int, strength: float = 0.75) -> np.ndarray:
     try:
         import noisereduce as nr
-        flat = audio.flatten()
-        reduced = nr.reduce_noise(y=flat, sr=sample_rate, prop_decrease=float(strength))
-        return reduced.reshape(audio.shape).astype(np.float32)
+        # Downmix multi-channel audio to mono instead of interleaving channels.
+        mono = downmix_to_mono(audio)
+        reduced = nr.reduce_noise(y=mono, sr=sample_rate, prop_decrease=float(strength))
+        result = np.asarray(reduced, dtype=np.float32)
+        if audio.ndim == 2 and audio.shape[1] == 1:
+            return result.reshape(-1, 1)
+        return result
     except ImportError:
         logger.debug("noisereduce not installed; skipping. Install: pip install noisereduce")
         return audio

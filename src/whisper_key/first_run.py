@@ -1,57 +1,93 @@
 # first_run.py
-# Shows a one-time welcome window on the very first launch.
-# A flag file in %APPDATA%\whisperkey marks completion so the window never
-# re-appears unless the user deletes that file. The window is intentionally
-# minimal: 3 tips + a privacy promise, no settings, no wizard. The full
-# wizard lives in setup_wizard.py for users who run `--setup` explicitly.
+# Shows a one-time welcome window on the very first launch, spawned in its own
+# Python subprocess so it never creates a second tk.Tk() interpreter alongside
+# LevelOverlay. A flag file in the user app-data directory marks completion.
 
 import logging
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
-from .utils import get_user_app_data_path
+from .safe_io import atomic_write_text
+from .utils import get_user_app_data_path, python_module_command
 
 logger = logging.getLogger(__name__)
 
 # Sentinel file written after the user dismisses the welcome window.
 _FLAG_FILE = 'first_run_complete.txt'
 
+_proc_lock = threading.Lock()
+_welcome_process = None
+
 
 # Returns True only when the user has never completed first-run before.
-# Cheap call — just a filesystem stat — safe to invoke on every launch.
+# Cheap call (just a filesystem stat) safe to invoke on every launch.
 def is_first_run() -> bool:
     return not (Path(get_user_app_data_path()) / _FLAG_FILE).exists()
 
 
-# Called from the welcome window's Close handler. Writes the sentinel so we
-# don't re-show on next launch.
+# Called from the welcome window's Close handler. Writes the sentinel atomically
+# so we don't re-show on next launch.
 def mark_first_run_complete():
     try:
-        path = Path(get_user_app_data_path())
-        path.mkdir(parents=True, exist_ok=True)
-        (path / _FLAG_FILE).write_text("ok", encoding='utf-8')
+        path = Path(get_user_app_data_path()) / _FLAG_FILE
+        atomic_write_text(path, "ok")
     except Exception as e:
         logger.debug(f"Could not write first-run flag: {e}")
 
 
-# Spawns the welcome window on a daemon thread so it doesn't block the main
-# app from starting up. `hotkey_label` is the user's *current* configured
-# recording hotkey, displayed in the tip text so it's accurate.
+# Spawns the welcome window in a separate Python subprocess so it never runs a
+# second Tk interpreter in the main app process. `hotkey_label` is the user's
+# current configured recording hotkey, displayed in the tip text.
 def show_welcome_window(on_close=None, hotkey_label: str = "Ctrl+Win"):
-    threading.Thread(
-        target=_run_welcome,
-        args=(on_close, hotkey_label),
-        daemon=True,
-        name='welcome-window',
-    ).start()
+    global _welcome_process
+    with _proc_lock:
+        if _welcome_process is not None and _welcome_process.poll() is None:
+            return
+        try:
+            proc = subprocess.Popen(
+                python_module_command('whisper_key.first_run', '--hotkey', hotkey_label),
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            _welcome_process = proc
+        except Exception as e:
+            logger.warning(f"Could not launch welcome window subprocess: {e}")
+            if on_close:
+                on_close()
+            return
+
+    if on_close:
+        def _wait():
+            try:
+                proc.wait()
+            finally:
+                on_close()
+        threading.Thread(target=_wait, daemon=True, name='welcome-waiter').start()
+
+
+def _tray_tip_body() -> str:
+    if sys.platform == 'win32':
+        return (
+            "On Windows the tray hides icons by default. Click the ^ arrow on the "
+            "taskbar and drag the Whisper Local icon out for one-click access."
+        )
+    if sys.platform == 'darwin':
+        return (
+            "Look for the Whisper Local icon in the macOS menu bar for status, "
+            "profiles, history, and settings."
+        )
+    return (
+        "Check your desktop system tray or status bar for the Whisper Local icon "
+        "to access status, profiles, history, and settings."
+    )
 
 
 def _run_welcome(on_close, hotkey_label):
     try:
         import tkinter as tk
-        from tkinter import ttk
     except ImportError:
-        logger.warning("Tkinter unavailable — skipping welcome window")
+        logger.warning("Tkinter unavailable - skipping welcome window")
         if on_close:
             on_close()
         return
@@ -62,7 +98,7 @@ def _run_welcome(on_close, hotkey_label):
     FG_DIM = '#8b949e'
     ACCENT = '#1f6feb'
 
-    root = tk.Tk()
+    root = tk.Tk(className='WhisperLocalFirstRun')
     root.title("Welcome to Whisper Local")
     root.geometry("560x460")
     root.configure(bg=BG)
@@ -82,10 +118,8 @@ def _run_welcome(on_close, hotkey_label):
 
     items = [
         ("1.", f"Hold {hotkey_label} anywhere, speak, release.",
-         "Your words appear at the cursor in any app — chat, code, browser, terminal."),
-        ("2.", "The tray icon shows status & settings.",
-         "On Windows the tray hides icons by default — click the ^ arrow on the taskbar "
-         "and drag the Whisper Local icon out for one-click access."),
+         "Your words appear at the cursor in any app: chat, code, browser, terminal."),
+        ("2.", "The tray icon shows status & settings.", _tray_tip_body()),
         ("3.", "Run --doctor or --selftest if anything's off.",
          "Both ship with the app and surface common issues (mic permissions, missing model, etc.)."),
     ]
@@ -140,9 +174,21 @@ def _run_welcome(on_close, hotkey_label):
         if on_close:
             on_close()
 
-    tk.Button(btn_frame, text="Got it — let's dictate",
+    tk.Button(btn_frame, text="Got it - let's dictate",
               command=_done, bg=ACCENT, fg='white', relief='flat',
               padx=22, pady=6, font=('Segoe UI', 10, 'bold')).pack(side='right')
 
     root.protocol("WM_DELETE_WINDOW", _done)
     root.mainloop()
+
+
+def _main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--hotkey', default='Ctrl+Win')
+    args = parser.parse_args()
+    _run_welcome(on_close=None, hotkey_label=args.hotkey)
+
+
+if __name__ == '__main__':
+    _main()

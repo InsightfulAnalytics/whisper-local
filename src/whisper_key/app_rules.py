@@ -1,5 +1,9 @@
+# app_rules.py
+# Loads per-app dictation overrides from app_rules.yaml and matches them against
+# the active foreground window (imported lazily so pure helpers stay importable
+# without OS-specific dependencies).
+
 import logging
-import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -7,8 +11,9 @@ from ruamel.yaml import YAML
 
 # `foreground` is imported lazily inside match_for_foreground: the .platform
 # chain pulls in OS-specific deps (pywin32 / pyobjc) that lean environments
-# (CI smoke tests, dev checkouts) don't have. Keeping it lazy lets app_rules —
-# and its pure formatting_overrides() helper — import anywhere.
+# (CI smoke tests, dev checkouts) don't have. Keeping it lazy lets app_rules -
+# and its pure formatting_overrides() helper - import anywhere.
+from .safe_io import atomic_write_text, file_lock
 from .utils import get_user_app_data_path, resolve_asset_path
 
 USER_FILE = "app_rules.yaml"
@@ -31,16 +36,19 @@ class AppRules:
     def __init__(self):
         self.logger = logging.getLogger(__name__)
         self.rules: list = []
-        self._mtime = 0.0
+        self._file_sig = None
+        self._mtime = 0
         self._path: Optional[Path] = None
         self._load()
 
     def _load(self):
         user_path = Path(get_user_app_data_path()) / USER_FILE
-        if not user_path.exists():
-            defaults = Path(resolve_asset_path(DEFAULTS_FILE))
-            if defaults.exists():
-                shutil.copy2(defaults, user_path)
+        user_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(user_path):
+            if not user_path.exists():
+                defaults = Path(resolve_asset_path(DEFAULTS_FILE))
+                if defaults.exists():
+                    atomic_write_text(user_path, defaults.read_text(encoding="utf-8"))
 
         if not user_path.exists():
             return
@@ -48,25 +56,35 @@ class AppRules:
         self._path = user_path
         self._reload_from_disk()
 
+    def _read_sig(self) -> Optional[tuple[int, int]]:
+        if not self._path:
+            return None
+        try:
+            st = self._path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _reload_from_disk(self):
         if not self._path:
             return
         try:
             with open(self._path, encoding="utf-8") as f:
                 data = YAML().load(f) or {}
-            self.rules = data.get("rules", []) or []
-            self._mtime = self._path.stat().st_mtime
+            raw = data.get("rules", []) if isinstance(data, dict) else []
+            if not isinstance(raw, list):
+                raw = []
+            self.rules = [r for r in raw if isinstance(r, dict)]
+            self._file_sig = self._read_sig()
+            self._mtime = self._file_sig[0] if self._file_sig else 0
         except Exception as e:
             self.logger.error(f"Failed to load {self._path}: {e}")
 
     def _reload_if_changed(self):
         if not self._path:
             return
-        try:
-            mtime = self._path.stat().st_mtime
-        except OSError:
-            return
-        if mtime > self._mtime:
+        sig = self._read_sig()
+        if sig is not None and sig != self._file_sig:
             self.logger.info(f"Reloading {self._path}")
             self._reload_from_disk()
 

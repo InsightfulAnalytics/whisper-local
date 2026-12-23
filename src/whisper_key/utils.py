@@ -27,11 +27,13 @@ def beautify_hotkey(hotkey_string: str) -> str:
 def parse_hotkey(hotkey_string: str) -> list:
     if not hotkey_string:
         return []
-    return hotkey_string.lower().split('+')
+    return [part.strip() for part in hotkey_string.lower().split('+') if part.strip()]
 
 def is_installed_package():
-    # Check if running from an installed package
-    return 'site-packages' in __file__
+    # Check path segments rather than substring matching so a checkout folder
+    # named "my-site-packages" is not misclassified as an installed package.
+    parts = Path(__file__).parts
+    return 'site-packages' in parts or 'dist-packages' in parts
 
 def get_user_app_data_path():
     # On Linux CI / unsupported platforms, .platform doesn't ship a `paths`
@@ -99,7 +101,10 @@ def restart_or_exit(message_restart, message_exit):
     pyapp_exe = os.environ.get('PYAPP', '')
     if os.path.isfile(pyapp_exe):
         print(message_restart)
-        subprocess.Popen([pyapp_exe], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        popen_kwargs = {}
+        if sys.platform == 'win32':
+            popen_kwargs['creationflags'] = subprocess.CREATE_NEW_CONSOLE
+        subprocess.Popen([pyapp_exe], **popen_kwargs)
     else:
         print(message_exit)
     sys.exit(0)
