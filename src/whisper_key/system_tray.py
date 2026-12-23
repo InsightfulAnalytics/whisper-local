@@ -474,11 +474,29 @@ class SystemTray:
 
     def _restart_application_from_tray(self, icon=None, item=None):
         # Relaunch, then quit this instance — the new one's single-instance guard
-        # takes over the lock. Prefer the pyapp .exe when present (the standalone
-        # build); otherwise run the module with the same flags. Only quit if the
-        # relaunch actually spawned, so a failed restart can't just kill the app.
+        # takes over the lock. Under systemd --user on Linux, delegate to
+        # systemctl so the restarted process stays managed by the service unit
+        # instead of leaving an orphan outside it.
+        import shutil
         import subprocess
+        from .platform import IS_LINUX
         from .utils import app_relaunch_command
+        if IS_LINUX and os.environ.get('INVOCATION_ID') and shutil.which('systemctl'):
+            try:
+                active = subprocess.run(
+                    ['systemctl', '--user', 'is-active', '--quiet', 'whisper-local.service'],
+                    timeout=2,
+                )
+                if active.returncode == 0:
+                    subprocess.Popen(
+                        ['systemctl', '--user', '--no-block', 'restart', 'whisper-local.service'],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return
+            except Exception as e:
+                self.logger.warning(f"systemd restart fallback failed, using direct relaunch: {e}")
         try:
             pyapp = os.environ.get('PYAPP', '')
             if pyapp and os.path.isfile(pyapp):
@@ -492,10 +510,10 @@ class SystemTray:
         os.kill(os.getpid(), signal.SIGINT)
 
     def _run_doctor_in_window(self, icon=None, item=None):
-        self._run_module_in_window('--doctor')
+        self._run_console_command('--doctor', 'Whisper Local Diagnostics')
 
     def _run_stats_in_window(self, icon=None, item=None):
-        self._run_module_in_window('--stats')
+        self._run_console_command('--stats', 'Whisper Local Stats')
 
     def _open_settings_window(self, icon=None, item=None):
         self._run_module_in_window('--settings')
@@ -519,7 +537,7 @@ class SystemTray:
         self._run_module_in_window('--cheat-sheet')
 
     def _run_selftest_in_window(self, icon=None, item=None):
-        self._run_module_in_window('--selftest')
+        self._run_console_command('--selftest', 'Whisper Local Self-Test')
 
     def _bundle_logs_action(self, icon=None, item=None):
         import threading
@@ -561,6 +579,22 @@ class SystemTray:
                 self.notify("No changes to transforms.yaml")
         except Exception as e:
             self.logger.error(f"Failed to reload transforms: {e}")
+
+    # Runs a CLI action (doctor, stats, self-test) in its own terminal window
+    # on Linux, or via CREATE_NEW_CONSOLE on Windows.
+    def _run_console_command(self, flag: str, title: str):
+        import subprocess
+        from .utils import python_module_command
+        command = python_module_command('whisper_key.main', flag)
+        try:
+            if console.run_in_terminal(command, title=title):
+                return
+            subprocess.Popen(
+                command,
+                creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)
+            )
+        except Exception as e:
+            self.logger.error(f"Failed to launch {flag}: {e}")
 
     def _run_module_in_window(self, flag: str):
         import subprocess

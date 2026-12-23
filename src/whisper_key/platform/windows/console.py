@@ -138,3 +138,7 @@ def start_minimize_monitor(on_minimize):
 
     thread = threading.Thread(target=_poll, daemon=True)
     thread.start()
+
+
+def run_in_terminal(command, title="Whisper Local") -> bool:
+    return False
