@@ -20,3 +20,7 @@ def is_minimized():
 
 def start_minimize_monitor(on_minimize):
     pass
+
+
+def run_in_terminal(command, title="Whisper Local") -> bool:
+    return False
