@@ -62,6 +62,19 @@ class SafeIOTests(unittest.TestCase):
         self.assertEqual(mono.shape, (2,))
         np.testing.assert_allclose(mono, [2.0, 4.0])
 
+        stereo_i16 = np.array([[1000, 3000], [-2000, 2000]], dtype=np.int16)
+        mono_i16 = safe_io.downmix_to_mono(stereo_i16)
+        self.assertEqual(mono_i16.dtype, np.int16)
+        np.testing.assert_array_equal(mono_i16, np.array([2000, 0], dtype=np.int16))
+
+    def test_file_lock_is_reentrant_on_same_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.yaml"
+            with safe_io.file_lock(path):
+                with safe_io.file_lock(path):
+                    safe_io.atomic_write_text(path, "ok: true\n")
+            self.assertEqual(path.read_text(encoding="utf-8"), "ok: true\n")
+
 
 class BundleRedactionRegressionTests(unittest.TestCase):
 
@@ -87,6 +100,24 @@ class BundleRedactionRegressionTests(unittest.TestCase):
         files = [Path("app.log.10"), Path("app.log.2"), Path("app.log.1")]
         ordered = sorted(files, key=bundle_logs._rotated_log_sort_key)
         self.assertEqual([p.name for p in ordered], ["app.log.1", "app.log.2", "app.log.10"])
+
+    def test_redact_yaml_multiline_escaped_quote_and_bracket(self):
+        yaml_text = (
+            'whisper:\n'
+            '  hotwords: [\n'
+            '    "foo]bar",\n'
+            '    "secretword"\n'
+            '  ]\n'
+            'postprocess:\n'
+            '  llm:\n'
+            '    claude_api_key: "part1\\"\n'
+            '      part2secret" # it\'s fine\n'
+            '    claude_model: claude-haiku-4-5\n'
+        )
+        redacted = bundle_logs._redact_yaml(yaml_text)
+        self.assertNotIn("secretword", redacted)
+        self.assertNotIn("part2secret", redacted)
+        self.assertIn("claude-haiku-4-5", redacted)
 
 
 class LinuxKeyboardSecurityTests(unittest.TestCase):

@@ -124,9 +124,11 @@ class TransformsManager:
         except Exception:
             used_sentinel = False
 
+        import sys
+        mod = 'cmd' if sys.platform == 'darwin' else 'ctrl'
         try:
             from .platform import keyboard as kb
-            kb.send_hotkey('ctrl', 'c')
+            kb.send_hotkey(mod, 'c')
             time.sleep(0.12)
             selection = pyperclip.paste() or ''
         except Exception as e:
@@ -177,7 +179,7 @@ class TransformsManager:
             from .platform import keyboard as kb
             pyperclip.copy(result)
             time.sleep(0.05)
-            kb.send_hotkey('ctrl', 'v')
+            kb.send_hotkey(mod, 'v')
             time.sleep(0.2)
         finally:
             try: pyperclip.copy(original_clipboard)

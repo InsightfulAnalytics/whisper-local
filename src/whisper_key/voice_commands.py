@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -132,7 +133,8 @@ class VoiceCommandManager:
             used_sentinel = False
 
         try:
-            keyboard.send_hotkey('ctrl', 'c')
+            copy_mod = 'cmd' if sys.platform == 'darwin' else 'ctrl'
+            keyboard.send_hotkey(copy_mod, 'c')
             time.sleep(delay_s)
             selection_text = pyperclip.paste() or ''
         except Exception:
@@ -371,10 +373,32 @@ class VoiceCommandManager:
                 self.logger.error(f"zenity confirm dialog failed: {e}")
                 return False
 
-        if shutil.which('kdialog'):
+        if sys.platform == 'darwin' and shutil.which('osascript'):
+            # Pass title and message via argv so quotes or markup in expanded
+            # command text can never inject AppleScript.
+            script = (
+                'on run argv\n'
+                'display dialog (item 2 of argv) with title (item 1 of argv) '
+                'buttons {"No", "Yes"} default button "No" with icon caution\n'
+                'end run'
+            )
             try:
                 result = subprocess.run(
-                    ['kdialog', '--title', title, '--warningyesno', message,
+                    ['osascript', '-e', script, '--', title, message],
+                    capture_output=True,
+                    check=False,
+                )
+                return result.returncode == 0
+            except Exception as e:
+                self.logger.error(f"osascript confirm dialog failed: {e}")
+                return False
+
+        if shutil.which('kdialog'):
+            import html as _html
+            try:
+                result = subprocess.run(
+                    ['kdialog', '--title', title,
+                     '--warningyesno', _html.escape(message, quote=False),
                      '--default', 'No'],
                     check=False,
                 )
@@ -394,9 +418,8 @@ class VoiceCommandManager:
                 "r.destroy(); sys.exit(0 if ok else 1)"
             )
             try:
-                import sys as _sys
                 result = subprocess.run(
-                    [_sys.executable, '-P', '-c', script, title, message],
+                    [sys.executable, '-P', '-c', script, title, message],
                     check=False,
                 )
                 return result.returncode == 0

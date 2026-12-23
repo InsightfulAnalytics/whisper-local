@@ -93,7 +93,8 @@ class ModelRegistry:
         ref_main = os.path.join(model_dir, 'refs', 'main')
         if os.path.isfile(ref_main):
             try:
-                revision = open(ref_main, 'r', encoding='utf-8').read().strip()
+                with open(ref_main, 'r', encoding='utf-8') as f:
+                    revision = f.read().strip()
                 if revision:
                     candidate = os.path.join(snapshots_dir, revision)
                     if os.path.isdir(candidate):

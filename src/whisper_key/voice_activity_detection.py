@@ -26,12 +26,14 @@ VAD_HOP_DURATION_SEC = 0.016  # Fixed 256 samples at 16kHz
 VAD_CHUNK_SIZE = 256
 
 def convert_audio_for_ten_vad(audio_data: np.ndarray) -> np.ndarray:
-    # Downmix multi-channel audio to 1D mono without interleaving L/R channels.
+    # Check original dtype before downmixing so int16 stereo PCM is never
+    # misinterpreted as out-of-range float64.
+    was_floating = np.issubdtype(audio_data.dtype, np.floating)
     audio_flat = downmix_to_mono(audio_data)
 
     # Scale any floating-point dtype (float32, float64, etc.) to int16 range
     # so float64 arrays are not truncated to zeros before VAD inference.
-    if np.issubdtype(audio_flat.dtype, np.floating):
+    if was_floating or np.issubdtype(audio_flat.dtype, np.floating):
         audio_flat = np.clip(audio_flat, -1.0, 1.0)
         audio_int16 = (audio_flat * 32767).astype(np.int16)
     else:
@@ -85,8 +87,10 @@ class VadManager:
             self.ten_vad_precheck = TenVad()
             self.logger.info("TEN VAD precheck instance initialized")
         if self.vad_realtime_enabled:
-            self.ten_vad_realtime = TenVad()
-            self.logger.info("TEN VAD realtime instance initialized")
+            # Each ContinuousVoiceDetector creates its own TenVad() instance so
+            # RNN state is never shared; keep only a lightweight marker here.
+            self.ten_vad_realtime = True
+            self.logger.info("TEN VAD realtime monitoring enabled")
 
     def check_audio_for_speech(self, audio_data: np.ndarray) -> bool:
         if not self.vad_precheck_enabled or self.ten_vad_precheck is None:

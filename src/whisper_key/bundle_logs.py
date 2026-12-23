@@ -191,11 +191,11 @@ def _redact(text: str) -> str:
     return text
 
 
-# Counts whether a YAML quoted string opened on `value` remains unclosed on
-# the same line so multiline quoted secrets are skipped in full.
-def _has_unclosed_quote(value: str, quote_char: str) -> bool:
+# Scans a YAML quoted scalar fragment starting inside `quote_char` and returns
+# `quote_char` if still unclosed at end of line, or None once closed.
+def _scan_quote_state(text: str, quote_char: str) -> str | None:
     escaped = False
-    for ch in value[1:]:
+    for ch in text:
         if escaped:
             escaped = False
             continue
@@ -203,8 +203,35 @@ def _has_unclosed_quote(value: str, quote_char: str) -> bool:
             escaped = True
             continue
         if ch == quote_char:
-            return False
-    return True
+            return None
+    return quote_char
+
+
+# Returns True if a flow list line contains an unquoted closing ']'.
+def _flow_list_closed(text: str, quote_char: str | None) -> tuple[bool, str | None]:
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if quote_char == '"' and ch == '\\':
+            escaped = True
+            continue
+        if quote_char is not None:
+            if ch == quote_char:
+                quote_char = None
+        else:
+            if ch in ('"', "'"):
+                quote_char = ch
+            elif ch == ']':
+                return True, None
+    return False, quote_char
+
+
+# Counts whether a YAML quoted string opened on `value` remains unclosed on
+# the same line so multiline quoted secrets are skipped in full.
+def _has_unclosed_quote(value: str, quote_char: str) -> bool:
+    return _scan_quote_state(value[1:], quote_char) is not None
 
 
 # Line-by-line YAML redactor that masks sensitive scalar, quoted/multiline,
@@ -229,11 +256,12 @@ def _redact_yaml(text: str) -> str:
 
         if key == 'hotwords':
             if value.startswith('['):
-                # Flow list (possibly spanning multiple lines until ']').
+                # Flow list (possibly spanning multiple lines until unquoted ']').
                 out.append(f"{indent}{key}{sep}[<REDACTED>]{newline}")
+                closed, quote_state = _flow_list_closed(value[1:], None)
                 i += 1
-                while ']' not in value and i < len(lines):
-                    value = lines[i]
+                while not closed and i < len(lines):
+                    closed, quote_state = _flow_list_closed(lines[i], quote_state)
                     i += 1
                 continue
             if value == '' or value.startswith('#'):
@@ -272,14 +300,12 @@ def _redact_yaml(text: str) -> str:
 
         # Quoted scalar that may span multiple lines.
         if value and value[0] in ('"', "'") and _has_unclosed_quote(value, value[0]):
-            quote_char = value[0]
+            quote_state = _scan_quote_state(value[1:], value[0])
             out.append(f"{indent}{key}{sep}\"<REDACTED>\"{newline}")
             i += 1
-            while i < len(lines):
-                nxt = lines[i]
+            while quote_state is not None and i < len(lines):
+                quote_state = _scan_quote_state(lines[i], quote_state)
                 i += 1
-                if quote_char in nxt:
-                    break
             continue
 
         # Single-line scalar (drops any trailing inline comment on the secret line).

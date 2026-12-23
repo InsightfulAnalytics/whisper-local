@@ -16,14 +16,18 @@ from typing import Any, Callable, Iterator, Optional
 # properly) and Windows byte-range locks (which behave inconsistently across
 # threads). Guarded by _PROCESS_LOCKS_GUARD.
 _PROCESS_LOCKS_GUARD = threading.Lock()
-_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+# Track per-thread held lock paths so same-thread re-entry reuses the already
+# acquired advisory lock instead of opening a second POSIX flock() fd and
+# deadlocking against itself.
+_HELD_LOCKS = threading.local()
 
 
-def _get_process_lock(key: str) -> threading.RLock:
+def _get_process_lock(key: str) -> threading.Lock:
     with _PROCESS_LOCKS_GUARD:
         lock = _PROCESS_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = threading.Lock()
             _PROCESS_LOCKS[key] = lock
         return lock
 
@@ -61,16 +65,32 @@ def file_lock(path: os.PathLike | str) -> Iterator[None]:
     target = Path(path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.parent / f".{target.name}.lock"
-    proc_lock = _get_process_lock(str(lock_path))
+    key = str(lock_path)
 
+    held = getattr(_HELD_LOCKS, 'depths', None)
+    if held is None:
+        held = {}
+        _HELD_LOCKS.depths = held
+
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+
+    proc_lock = _get_process_lock(key)
     with proc_lock:
         # Open with a+b (never 'w') so existing lock content is never truncated
         # before acquiring the advisory lock.
         with open(lock_path, 'a+b') as handle:
             _lock_file_handle(handle)
+            held[key] = 1
             try:
                 yield
             finally:
+                held.pop(key, None)
                 with contextlib.suppress(OSError):
                     _unlock_file_handle(handle)
 
@@ -175,5 +195,12 @@ def downmix_to_mono(audio_data):
     if audio_data.ndim == 2:
         if audio_data.shape[1] == 1:
             return audio_data[:, 0]
-        return audio_data.mean(axis=1)
+        mono = audio_data.mean(axis=1)
+        # numpy.mean() promotes integer PCM (e.g. int16) to float64 without
+        # rescaling to [-1, 1]; preserve the original integer dtype so callers
+        # inspecting dtype do not clip int16 samples as out-of-range floats.
+        orig_dtype = getattr(audio_data, 'dtype', None)
+        if orig_dtype is not None and getattr(orig_dtype, 'kind', None) in ('i', 'u'):
+            return mono.round().astype(orig_dtype)
+        return mono
     return audio_data.reshape(-1)

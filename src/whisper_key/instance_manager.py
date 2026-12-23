@@ -97,6 +97,8 @@ def _is_whisper_process(pid: int) -> bool:
             return False
 
     if sys.platform == "win32":
+        # Prefer wmic when present, falling back to PowerShell CIM on Windows 11
+        # 24H2+ where wmic has been removed.
         try:
             proc = subprocess.run(
                 ["wmic", "process", "where", f"ProcessId={pid}", "get", "CommandLine"],
@@ -104,6 +106,19 @@ def _is_whisper_process(pid: int) -> bool:
             )
             cmdline = proc.stdout.lower().encode("utf-8", errors="ignore")
             return proc.returncode == 0 and any(marker in cmdline for marker in _WHISPER_MARKERS)
+        except FileNotFoundError:
+            try:
+                proc = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-Command",
+                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+                    ],
+                    capture_output=True, text=True, timeout=4.0,
+                )
+                cmdline = proc.stdout.lower().encode("utf-8", errors="ignore")
+                return proc.returncode == 0 and any(marker in cmdline for marker in _WHISPER_MARKERS)
+            except Exception:
+                return False
         except Exception:
             return False
 

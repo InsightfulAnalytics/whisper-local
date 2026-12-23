@@ -1074,7 +1074,7 @@ class StateManager:
     def _is_valid_audio_device_id(self, device_id) -> bool:
         if device_id is None or device_id == -1:
             return True
-        if not isinstance(device_id, int):
+        if isinstance(device_id, bool) or not isinstance(device_id, int):
             return False
         try:
             with PORTAUDIO_LOCK:
