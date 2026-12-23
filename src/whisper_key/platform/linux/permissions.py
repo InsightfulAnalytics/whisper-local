@@ -7,5 +7,9 @@ def check_accessibility_permission() -> bool:
     return True
 
 
+def request_accessibility_permission():
+    pass
+
+
 def handle_missing_permission(config_manager) -> bool:
     return True

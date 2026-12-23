@@ -1,3 +1,7 @@
+# hotkeys.py (macOS)
+# Global hotkey listener backed by AppKit's NSEvent global monitor. Rejects
+# bindings containing unsupported or unknown keys instead of degrading them.
+
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -15,11 +19,17 @@ NSFlagsChangedMask = 1 << 12
 MODIFIER_FLAGS = {
     'ctrl': 1 << 18,
     'control': 1 << 18,
+    'lctrl': 1 << 18,
+    'rctrl': 1 << 18,
     'cmd': 1 << 20,
     'command': 1 << 20,
     'option': 1 << 19,
     'alt': 1 << 19,
+    'lalt': 1 << 19,
+    'ralt': 1 << 19,
     'shift': 1 << 17,
+    'lshift': 1 << 17,
+    'rshift': 1 << 17,
     'fn': 1 << 23,
     'function': 1 << 23,
 }
@@ -58,32 +68,53 @@ _bindings: list[ParsedBinding] = []
 _state = ModifierStateTracker()
 
 
-def _parse_hotkey_string(hotkey_str: str) -> tuple[int, int | None]:
+# ---------------------------------------------------------------------------
+# Binding parsing
+# ---------------------------------------------------------------------------
+
+# Returns (modifiers, keycode), or None if any token is unsupported or invalid.
+def _parse_hotkey_string(hotkey_str: str) -> tuple[int, int | None] | None:
     parts = [p.strip().lower() for p in hotkey_str.split('+')]
 
     modifiers = 0
     keycode = None
 
     for part in parts:
-        if part in ('win', 'window', 'windows', 'super'):
-            continue
+        if not part:
+            logger.warning(f"Ignoring hotkey '{hotkey_str}': empty key token")
+            return None
+
+        if part in ('win', 'window', 'windows', 'super', 'lwin', 'rwin'):
+            logger.warning(f"Ignoring hotkey '{hotkey_str}': unsupported macOS modifier '{part}'")
+            return None
 
         if part in MODIFIER_FLAGS:
             modifiers |= MODIFIER_FLAGS[part]
         elif part in KEY_CODES:
+            if keycode is not None:
+                logger.warning(f"Ignoring hotkey '{hotkey_str}': multiple non-modifier keys")
+                return None
             keycode = KEY_CODES[part]
         else:
-            logger.warning(f"Unknown key in hotkey string: {part}")
+            logger.warning(f"Ignoring hotkey '{hotkey_str}': unknown key '{part}'")
+            return None
+
+    if modifiers == 0 and keycode is None:
+        logger.warning(f"Ignoring empty hotkey binding: '{hotkey_str}'")
+        return None
 
     return modifiers, keycode
 
 
-def _parse_binding(binding: list) -> ParsedBinding:
+def _parse_binding(binding: list) -> ParsedBinding | None:
     hotkey_str = binding[0]
     press_cb = binding[1]
     release_cb = binding[2] if len(binding) > 2 else None
 
-    modifiers, keycode = _parse_hotkey_string(hotkey_str)
+    parsed = _parse_hotkey_string(hotkey_str)
+    if parsed is None:
+        return None
+    modifiers, keycode = parsed
 
     return ParsedBinding(
         original=hotkey_str,
@@ -94,11 +125,18 @@ def _parse_binding(binding: list) -> ParsedBinding:
     )
 
 
+# ---------------------------------------------------------------------------
+# Event handling
+# ---------------------------------------------------------------------------
+
 def _handle_flags_changed(event):
     old_flags, new_flags, pressed, released = _state.update(event.modifierFlags())
 
     for binding in _bindings:
         if binding.keycode is not None:
+            continue
+        # Never fire a modifier-only binding with no modifiers set.
+        if binding.modifiers == 0:
             continue
 
         if new_flags == binding.modifiers and old_flags != binding.modifiers:
@@ -120,6 +158,9 @@ def _handle_flags_changed(event):
 
 
 def _handle_key_down(event):
+    if event.isARepeat():
+        return
+
     current_flags = event.modifierFlags() & MODIFIER_MASK
     key_code = event.keyCode()
 
@@ -147,9 +188,18 @@ def _handle_event(event):
         _handle_key_down(event)
 
 
+# ---------------------------------------------------------------------------
+# Backend API
+# ---------------------------------------------------------------------------
+
 def register(bindings: list):
     global _bindings
-    _bindings = [_parse_binding(b) for b in bindings]
+    parsed_bindings = []
+    for b in bindings:
+        parsed = _parse_binding(b)
+        if parsed is not None:
+            parsed_bindings.append(parsed)
+    _bindings = parsed_bindings
     logger.info(f"Registered {len(_bindings)} hotkey bindings")
     for b in _bindings:
         binding_type = "modifier-only" if b.keycode is None else "traditional"
@@ -158,6 +208,9 @@ def register(bindings: list):
 
 def start():
     global _monitor
+    # Remove any active monitor first so repeated start() calls never leak it.
+    if _monitor is not None:
+        stop()
     _state.reset()
 
     mask = NSKeyDownMask | NSFlagsChangedMask

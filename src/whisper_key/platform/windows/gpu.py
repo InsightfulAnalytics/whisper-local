@@ -137,6 +137,10 @@ def _detect_amd_gpu() -> str | None:
     return None
 
 
+def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version_str.split('.'))
+
+
 def _find_cuda_runtime() -> str | None:
     search_dirs = []
 
@@ -152,10 +156,14 @@ def _find_cuda_runtime() -> str | None:
     for search_dir in search_dirs:
         if not search_dir or not os.path.isdir(search_dir):
             continue
+        candidates = []
         for dll_path in glob.glob(os.path.join(search_dir, 'cudart64_*.dll')):
             version = _get_cuda_version_from_dll(dll_path)
             if version:
-                return version
+                candidates.append((_parse_version_tuple(version), version))
+        # Pick the highest CUDA runtime version deterministically instead of glob order.
+        if candidates:
+            return max(candidates)[1]
 
     return None
 
@@ -196,10 +204,14 @@ def _find_rocm_runtime() -> str | None:
     for search_dir in search_dirs:
         if not search_dir or not os.path.isdir(search_dir):
             continue
+        candidates = []
         for dll_path in glob.glob(os.path.join(search_dir, 'amdhip64_*.dll')):
             version = _get_hip_version_from_dll(dll_path)
             if version:
-                return version
+                candidates.append((_parse_version_tuple(version), version))
+        # Pick the highest HIP runtime version deterministically instead of glob order.
+        if candidates:
+            return max(candidates)[1]
 
     return None
 

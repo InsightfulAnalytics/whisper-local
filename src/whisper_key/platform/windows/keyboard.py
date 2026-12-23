@@ -1,10 +1,14 @@
+# keyboard.py (Windows)
+# Synthesises keys, hotkeys, and Unicode text through Win32 SendInput.
+# Uses use_last_error=True so GetLastError is captured before Python clobbers it.
+
 import ctypes
 import ctypes.wintypes as wintypes
 import logging
 
 logger = logging.getLogger(__name__)
 
-user32 = ctypes.windll.user32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
@@ -100,14 +104,17 @@ def _make_unicode_input(char_code, flags=0):
     return inp
 
 
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
+
+
 def _send(inputs):
     n = len(inputs)
     array = (INPUT * n)(*inputs)
     sent = user32.SendInput(n, array, ctypes.sizeof(INPUT))
     if sent != n:
-        # SendInput fails silently otherwise — 0 with ERROR_ACCESS_DENIED (5)
-        # means UIPI or security software blocked the synthetic input
-        err = ctypes.windll.kernel32.GetLastError()
+        # Capture immediately via use_last_error so ctypes/Python never clobbers it.
+        err = ctypes.get_last_error()
         logger.error(f"SendInput injected only {sent}/{n} events (WinError {err})")
     else:
         logger.info(f"SendInput injected {sent}/{n} events OK")
@@ -142,8 +149,10 @@ def send_hotkey(*keys: str):
 
 
 def type_text(text: str):
+    # Normalize CRLF/CR to LF so Windows line endings do not emit a double newline.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     inputs = []
-    for char in text:
+    for char in normalized:
         if char == "\n":
             inputs.append(_make_vk_input(VK_RETURN))
             inputs.append(_make_vk_input(VK_RETURN, KEYEVENTF_KEYUP))
