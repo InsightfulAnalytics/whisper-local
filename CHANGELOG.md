@@ -113,6 +113,11 @@ History inherited from upstream [`whisper-key-local`](https://github.com/PinW/wh
   `user_settings.yaml`.
 
 ### Fixed
+- **A GPU without cuBLAS froze the first dictation.** The model loads on CUDA without the
+  `nvidia-cublas-cu12` runtime, so startup looked normal; the load-time warm-up decode then failed
+  and was logged at DEBUG, and every decode after that hung in `WhisperModel.encode`. A failed
+  warm-up now stops the load, so on CUDA the existing GPU recovery prompt offers a GPU reinstall
+  or a CPU fallback.
 - **No false "Microphone lost" at startup on Windows.** The first attempt to open the microphone
   fails on each launch and the immediate retry works. Only a repeated failure is announced now.
 - **Tray > Restart closed the app on Windows and never reopened it.** It relaunched `argv[0]` as
