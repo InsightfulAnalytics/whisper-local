@@ -236,18 +236,24 @@ class WhisperEngine:
         return self._loading_thread is not None and self._loading_thread.is_alive()
     
 
+    # Decode a second of silence at load. It pays the one-off setup cost before the
+    # first dictation, and it proves the model can decode at all. A model loads on
+    # CUDA without cuBLAS; its first decode then raises, and every decode after it
+    # in the process hangs. So a failure here stops the load, and on CUDA main
+    # offers a GPU reinstall or a CPU fallback, rather than freezing at dictation.
     def _warmup(self):
+        silent = np.zeros(16000, dtype=np.float32)
+        t0 = time.time()
         try:
-            silent = np.zeros(16000, dtype=np.float32)
-            t0 = time.time()
             segments, _ = self.model.transcribe(
                 silent, language=self.language, beam_size=1, vad_filter=False
             )
             for _ in segments:
                 pass
-            self.logger.info(f"Whisper warmup completed in {time.time() - t0:.2f}s")
         except Exception as e:
-            self.logger.debug(f"Whisper warmup skipped: {e}")
+            raise RuntimeError(
+                f"Whisper model loaded on {self.device} but cannot decode: {e}") from e
+        self.logger.info(f"Whisper warmup completed in {time.time() - t0:.2f}s")
 
     def transcribe_audio(self,
                          audio_data: np.ndarray) -> Optional[str]:
